@@ -1,0 +1,228 @@
+{
+  "_comment": "Tool definitions the bridge advertises. handledBy 'bridge' tools are answered by the bridge itself; 'editor' tools are forwarded to the editor and must match the editor's tools/list.",
+  "tools": [
+    {
+      "name": "uaip_get_editor_status",
+      "handledBy": "bridge",
+      "description": "Return the current connection status of the UE Editor. Answered by this bridge without triggering auto-launch: the transport is probed on every call, so IsConnected and IsPortListening are measurements rather than cached values. Follow RecommendedAction; State is a diagnostic string and new values may be added to it. Use this before issuing lifecycle commands such as ShutdownEditor, and after a command reported that it may still be running.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "uaip_execute",
+      "handledBy": "editor",
+      "description": "Execute a UAIP command in the Unreal Editor and return the result.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "CommandName": {
+            "type": "string",
+            "description": "Name of the UAIP command to execute."
+          },
+          "Params": {
+            "type": "object",
+            "description": "Command parameters as a JSON object.",
+            "additionalProperties": true
+          },
+          "SessionId": {
+            "type": "string",
+            "description": "Session ID. Ignored when set by the caller: this MCP bridge overwrites it with its own per-process session so that one conversation maps to one UAIP session."
+          },
+          "TimeoutSeconds": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 1800,
+            "description": "Seconds to wait for this command before giving up with an execution timeout. A JSON number from 1 to 1800; defaults to 120 when omitted. Raise it for a command that legitimately runs longer, such as RunAutomationTest with a large TimeoutSec, and give it more than the command's own limit. This bridge waits correspondingly longer for the answer. Out-of-range values and anything that is not a JSON number, numeric strings included, are refused before the command runs. Giving up does not cancel the command: it may still finish in the editor afterwards. A command that occupies the game thread synchronously, or one that runs while the game thread is stalled by other work, is not cut off when TimeoutSeconds passes; the result returned is the one produced at completion, and the outer bound is this bridge's own wait."
+          }
+        },
+        "required": [
+          "CommandName"
+        ]
+      }
+    },
+    {
+      "name": "uaip_list_commands",
+      "handledBy": "editor",
+      "description": "Lists UAIP commands out of roughly 1500 registered across UAIP native and Toolset bridge providers. When you do not yet know which domain to target, call this first with ResultMode='Providers' to see per-provider command counts, then narrow with ProviderPrefix. Otherwise narrow with ProviderPrefix and/or KeywordFilter, and pair Limit with IncludeDescription to compare candidates without a DescribeCommand round trip per command. An unfiltered, unlimited call returns every command and is not the standard way to use this tool.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ProviderPrefix": {
+            "type": "string",
+            "description": "Return only commands belonging to providers whose name starts with this prefix (e.g. 'UAIP.Editor'). Allowed characters: [A-Za-z0-9_.]. No leading/trailing/consecutive dots."
+          },
+          "KeywordFilter": {
+            "type": "string",
+            "description": "Case-insensitive substring match against command Name and Description. Max 256 characters."
+          },
+          "IncludeUnavailable": {
+            "type": "boolean",
+            "description": "When false (default), commands that are currently unavailable are excluded from the list -- they never appear in Commands and only show up as counts in HiddenCount / HiddenReasons / HiddenAdditionalReasons. When true, unavailable commands are included as Available:false entries with UnavailableReason, AdditionalUnavailableReasons and RequiredCapabilities, and HiddenCount reports 0. UnavailableReason and HiddenReasons only carry the first reason found for each command; AdditionalUnavailableReasons and HiddenAdditionalReasons list every other reason that applies at the same time, so granting the capability named in UnavailableReason does not guarantee the command becomes available -- check those fields for reasons such as a disabled optional plugin."
+          },
+          "Stability": {
+            "type": "string",
+            "description": "Return only commands with this exact stability. One of: Stable, Experimental, Deprecated. When omitted, all stability values are returned."
+          },
+          "ResultMode": {
+            "type": "string",
+            "description": "Selects what the response body lists. One of: Commands, Providers. Case-insensitive. Defaults to Commands, which returns the matched commands themselves. Providers instead returns one entry per provider owning at least one matched command, sorted by Name ascending, each carrying CommandCount (currently visible) and HiddenCommandCount (withheld as unavailable); reach for it first when you do not yet know which ProviderPrefix to filter on. Note the unit change: in Providers mode TotalResultCount and ReturnedCount count providers, while HiddenCount, HiddenCapabilities, HiddenReasons and HiddenAdditionalReasons keep counting commands."
+          },
+          "Limit": {
+            "type": "integer",
+            "description": "Maximum number of entries to place in the response body. Must be an integer between 1 and 1000; when omitted, every matched entry is returned. It caps entries of whatever ResultMode selects, so commands in Commands mode and providers in Providers mode. TotalResultCount (matched entries before this cap), ReturnedCount (entries actually returned) and Truncated (whether this cap dropped any) are reported whether or not Limit is given. Entries dropped by this cap are not hidden commands: HiddenCount ignores Limit entirely, so on a truncated Providers response the returned HiddenCommandCount values sum to less than HiddenCount."
+          },
+          "IncludeDescription": {
+            "type": "boolean",
+            "description": "When true, every returned command carries its Description, so candidates can be compared without one DescribeCommand round trip each. Defaults to false, which reproduces the previous response exactly. Pair it with Limit: descriptions are long enough that asking for them over an unbounded result set produces a very large response. Only meaningful when ResultMode is Commands - it is silently ignored, not rejected, when ResultMode is Providers, since providers have no description to report."
+          },
+          "SessionId": {
+            "type": "string",
+            "description": "Session ID. Ignored when set by the caller: this MCP bridge overwrites it with its own per-process session so that one conversation maps to one UAIP session."
+          }
+        }
+      }
+    },
+    {
+      "name": "uaip_describe_command",
+      "handledBy": "editor",
+      "description": "Return the schema and description of a single UAIP command. When the command is unavailable, the response reports every reason that applies, not just the first: UnavailableReason carries the first and AdditionalUnavailableReasons lists the rest, so a missing capability never hides that the handler itself is also unavailable.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "CommandName": {
+            "type": "string",
+            "description": "Name of the command to describe."
+          },
+          "SessionId": {
+            "type": "string",
+            "description": "Session ID. Ignored when set by the caller: this MCP bridge overwrites it with its own per-process session so that one conversation maps to one UAIP session."
+          }
+        },
+        "required": [
+          "CommandName"
+        ]
+      }
+    },
+    {
+      "name": "uaip_query_capabilities",
+      "handledBy": "editor",
+      "description": "Query the capability flags supported by the running UE editor instance.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "IncludeUnavailable": {
+            "type": "boolean",
+            "description": "When false (default), the RegisteredCapabilities catalog is omitted -- it lists every capability the loaded modules declare and is large -- and only RegisteredCapabilityCount and UngrantedCapabilityCount are returned. When true, the catalog is included, one entry per capability with Name, DefaultPolicy and IsGranted. An entry carrying UnavailableReason 'NotInThisEdition' names a capability this edition does not ship, so IsGranted is false and cannot be changed by granting it. The two counts are returned either way and do not change with this parameter."
+          },
+          "SessionId": {
+            "type": "string",
+            "description": "Session ID. Ignored when set by the caller: this MCP bridge overwrites it with its own per-process session so that one conversation maps to one UAIP session."
+          }
+        }
+      }
+    },
+    {
+      "name": "uaip_reload_config",
+      "handledBy": "bridge",
+      "description": "Reload the MCP bridge configuration without restarting the MCP session. Reads config.json for updated settings (note: UAIP_UE_EDITOR_PATH / UAIP_UPROJECT_PATH from the .mcp.json env block are fixed at process start and cannot be reloaded — use EditorPath / UProjectPath arguments instead; by default both arguments are pinned to the values the bridge started with, see below). Five settings only take effect in a freshly launched editor: the editor path, the uproject path, the HTTP port, the scenario flag and launch_attended. When one of them changes, an editor this bridge launched is shut down and relaunches with the new settings on the next tool call; if that editor refuses ShutdownEditor, its answer is returned and nothing is changed. An editor this bridge did not launch (one it attached to, for example after RestartEditor or an MCP reconnect) is never stopped by a reload: the reload is refused with nothing changed, and the answer names the steps to take instead. A reload that arrives while another tool call is still running is refused the same way; retry once that call has finished. While a reload runs, every other tool call (uaip_get_editor_status and a second uaip_reload_config included) is turned away at once without doing anything; send it again once the reload has finished. If a reload does not finish and calls keep being turned away well past the time it should take, reconnect the MCP session. In attach-only (guest) mode the refusal for an editor this bridge did not launch does not apply: a reload that changes the HTTP port, or the project path when allow_reload_project_switch was true when the bridge started (retargeting the bridge to an editor of another project), drops the connection if it has one, applies the new configuration and never stops the editor. Switching attach_only alone never stops an editor either; the answer says what the next tool call does under the new setting. EditorExtraArgs is different: changing it never shuts down a running editor, and the new arguments take effect the next time the bridge launches the editor. Unless allow_reload_launch_command was true when the bridge started, the editor path, EditorExtraArgs, the scenario flag and launch_attended keep the values the bridge started with: a reload that would change any of them, through an argument or through config.json, is refused with PolicyViolation and nothing is changed. Unless allow_reload_project_switch was true when the bridge started, the project path keeps the value the bridge started with: a reload that would change it, through UProjectPath or through config.json, is refused with PolicyViolation and nothing is changed. This applies in attach-only mode too. Unless allow_reload_bridge_code was true when the bridge started, a reload never re-reads the bridge's own code, and is refused when a bridge file has changed on disk since startup.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "EditorExtraArgs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Replace the extra command-line arguments appended when the bridge launches the editor (e.g. ['-stomp2malloc', '-MallocStomp2MinSize=65']). One argument per element; do not add quotes around values with spaces. An empty array removes them; omitting this keeps the current ones. Applied the next time the bridge launches the editor, NOT to an editor that is already running: to apply them now, run UAIP.Editor.Workspace.ShutdownEditor; the next tool call that needs the editor launches it with them. A bridge in attach-only mode never launches the editor, so they never apply there. Refused: flags starting with -uaip- (managed by the bridge; the SafetyPolicy flags -uaip-policy-... are set in [UAIP.SafetyPolicy] of the project's Config/DefaultUAIP.ini instead, so a client cannot lift its own restrictions; likewise -ini:UAIP:... overrides of the UAIP ini), -unattended and -nopause (already passed by the bridge), and empty elements or elements containing control characters. Also refused with PolicyViolation, after the launch-command check: a new element that makes the engine run commands or load code (-ExecCmds=, -run=, -ExecutePythonScript=, -ini:... other than the UAIP ini, -Plugin=, -messaging ...) unless allow_reload_engine_command_arguments was true when the bridge started, and a new element with a switch whose name ends with INI= (no setting allows it). Elements equal to the ones in effect are not checked again."
+          },
+          "EditorPath": {
+            "type": "string",
+            "description": "Override path to the UE editor executable. Use this to switch the engine version at runtime (e.g. 'C:\\\\Program Files\\\\Epic Games\\\\UE_5.8\\\\Engine\\\\Binaries\\\\Win64\\\\UnrealEditor.exe'). Omitting it keeps the current value. Accepted only when allow_reload_launch_command was true when the bridge started; otherwise a different path is refused and only the path already in effect is accepted."
+          },
+          "UProjectPath": {
+            "type": "string",
+            "description": "Override path to the .uproject file. Accepted only when allow_reload_project_switch was true when the bridge started; otherwise a different path is refused and only the path already in effect is accepted. A different path is also refused when it contains a double quote (InvalidParams), when whitespace is followed by '-' or '/', or when a word after the first whitespace ends with Commandlet (PolicyViolation), because the editor can read those as arguments."
+          }
+        }
+      }
+    },
+    {
+      "name": "uaip_run_scenario",
+      "handledBy": "editor",
+      "description": "Submit a scenario (an ordered list of UAIP command steps) to the running UE editor. Requires the editor to be launched with the -uaip-enable-scenario CLI flag; otherwise the editor responds with PolicyViolation. Steps may splice an earlier step's output into a later step's Params using template references; see each step's Params description for the exact syntax.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ScenarioName": {
+            "type": "string",
+            "description": "Scenario identifier, matching [A-Za-z0-9_]{1,128}."
+          },
+          "SessionId": {
+            "type": "string",
+            "description": "Session ID. Ignored when set by the caller: this MCP bridge overwrites it with its own per-process session so that one conversation maps to one UAIP session."
+          },
+          "Variables": {
+            "type": "object",
+            "description": "Initial Variables available to the scenario context.",
+            "additionalProperties": true
+          },
+          "Steps": {
+            "type": "array",
+            "description": "Ordered list of step objects.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "StepName": {
+                  "type": "string"
+                },
+                "CommandName": {
+                  "type": "string"
+                },
+                "Params": {
+                  "type": "object",
+                  "description": "Command parameters. A string field may splice an earlier step's output with ${StepName.Result.<pointer>} (also .Success, .ErrorCode, .Artifacts.<id>, .Artifacts[<n>]) or ${Variables.<key>}. In the pointer, '.' and '/' both separate segments; start it with '/' to have it read as a literal JSON pointer instead, which is the only way to reach a key containing '.'. ${StepName.Result} references the whole object, but a large response will exceed the per-value size limit -- point at the field you need instead. Objects and arrays can only be spliced as a whole field, not inside a larger string.",
+                  "additionalProperties": true
+                },
+                "AbortOnFailure": {
+                  "type": "boolean"
+                },
+                "RetryCount": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "TimeoutSeconds": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "StepName",
+                "CommandName"
+              ]
+            }
+          }
+        },
+        "required": [
+          "ScenarioName",
+          "Steps"
+        ]
+      }
+    },
+    {
+      "name": "uaip_read_guide",
+      "handledBy": "bridge",
+      "description": "Read one of the agent guides that ship inside the UAIP plugin. Read the guide named 'index' first: it says which other guide to read for the task at hand. Call it without Name to list the available guides (Result.Guides, each with Name and SizeBytes); call it with a Name, which has no file extension, to get that guide's text in Result.Content. Result.Source names the plugin directory and version the guide came from; Result.Source.VersionMismatch is true when that plugin is older than this bridge supports, and OtherCandidates lists further plugin copies found in the same place. An invalid or unlisted Name fails with InvalidParams; a plugin that cannot be found (not installed or enabled, or UProjectPath not set) or a guide over 256 KiB fails with PreconditionFailed. The bridge answers this tool itself, never starts the editor and never forwards it to the editor.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "Name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+            "description": "Guide name, lowercase letters, digits and hyphens, 1 to 64 characters, not starting with a hyphen. Omit to list the guides."
+          }
+        }
+      }
+    }
+  ]
+}

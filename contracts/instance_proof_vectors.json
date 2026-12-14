@@ -1,0 +1,94 @@
+{
+  "_comment": "Every secret in this file is a made-up key used only to produce known answers for tests. It is not a real key and must never be used in production.",
+  "KeyIsForTestsOnly": true,
+  "MessagePrefix": "uaip-instance-proof-v1",
+  "MessageLayout": "prefix \\n challenge \\n port (decimal) \\n mode \\n 'true'|'false' (AuthRequired); key = ASCII bytes of Secret; HMAC-SHA1, lowercase hex",
+  "ProofVectors": [
+    {
+      "Name": "FullHTTP, auth required",
+      "Secret": "3F2A9C4E7B1D48E6A05C9D2F7E8B1346C7D0E9A2B5F84C1D9E3A6B7C2D5F8E01",
+      "Challenge": "00112233445566778899aabbccddeeff0123456789abcdeffedcba9876543210",
+      "Port": 8765,
+      "Mode": "FullHTTP",
+      "AuthRequired": true,
+      "ExpectedProof": "faa666cbbf7f619e09fd83d8bf6d35d5f0c2caba"
+    },
+    {
+      "Name": "MCPOnly, auth not required",
+      "Secret": "D41D8CD98F00B204E9800998ECF8427E5B9A1C3E7D2F4608A1B3C5D7E9F02468",
+      "Challenge": "f0e1d2c3b4a5968778695a4b3c2d1e0f0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "Port": 18790,
+      "Mode": "MCPOnly",
+      "AuthRequired": false,
+      "ExpectedProof": "4b8fd3a2f71a6e242dc02f24fa1d919c40256eec"
+    },
+    {
+      "Name": "MCPOnly, auth required",
+      "Secret": "D41D8CD98F00B204E9800998ECF8427E5B9A1C3E7D2F4608A1B3C5D7E9F02468",
+      "Challenge": "f0e1d2c3b4a5968778695a4b3c2d1e0f0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "Port": 18790,
+      "Mode": "MCPOnly",
+      "AuthRequired": true,
+      "ExpectedProof": "0ab9eacbb0e2dfeb3b5124a042c2576cbeeada31"
+    },
+    {
+      "Name": "FullHTTP, auth not required",
+      "Secret": "3F2A9C4E7B1D48E6A05C9D2F7E8B1346C7D0E9A2B5F84C1D9E3A6B7C2D5F8E01",
+      "Challenge": "00112233445566778899aabbccddeeff0123456789abcdeffedcba9876543210",
+      "Port": 8765,
+      "Mode": "FullHTTP",
+      "AuthRequired": false,
+      "ExpectedProof": "cfca2342d46d62ecb4ee345a4ea6f27c4fdc25a5"
+    },
+    {
+      "Name": "minimum port",
+      "Secret": "0000000000000000000000000000000000000000000000000000000000000000",
+      "Challenge": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "Port": 1,
+      "Mode": "MCPOnly",
+      "AuthRequired": false,
+      "ExpectedProof": "2c30f68bc7933186ccdbafad8e7ff5ef28b54c45"
+    },
+    {
+      "Name": "maximum port",
+      "Secret": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+      "Challenge": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "Port": 65535,
+      "Mode": "FullHTTP",
+      "AuthRequired": true,
+      "ExpectedProof": "69b0ff2da542345f61e319db6e963bd3d94c58d9"
+    }
+  ],
+  "HmacSha1Vectors": [
+    {
+      "Name": "RFC 2202 case 1",
+      "KeyHex": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+      "MessageHex": "4869205468657265",
+      "ExpectedHmacSha1": "b617318655057264e28bc0b6fb378c8ef146be00"
+    },
+    {
+      "Name": "RFC 2202 case 2",
+      "KeyHex": "4a656665",
+      "MessageHex": "7768617420646f2079612077616e7420666f72206e6f7468696e673f",
+      "ExpectedHmacSha1": "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+    },
+    {
+      "Name": "RFC 2202 case 3",
+      "KeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "MessageHex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "ExpectedHmacSha1": "125d7342b9ac11cd91a39af48aa17b4f63f175d3"
+    },
+    {
+      "Name": "RFC 2202 case 6 (key longer than the block size)",
+      "KeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "MessageHex": "54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374",
+      "ExpectedHmacSha1": "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+    },
+    {
+      "Name": "RFC 2202 case 7 (key and data longer than the block size)",
+      "KeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "MessageHex": "54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b657920616e64204c6172676572205468616e204f6e6520426c6f636b2d53697a652044617461",
+      "ExpectedHmacSha1": "e8e99d0f45237d786d6bbaa7965c7808bbff1a91"
+    }
+  ]
+}

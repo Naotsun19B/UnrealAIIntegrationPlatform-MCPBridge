@@ -1,0 +1,16 @@
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.30.0"
+ci = "github"
+# No shell or PowerShell installer is published.
+installers = []
+targets = ["x86_64-pc-windows-msvc"]
+pr-run-mode = "plan"
+github-attestations = true
+# The release workflow is written by hand (pinned actions, minimal permissions, archive
+# allow-list), so `dist generate` must not report it as out of date.
+allow-dirty = ["ci"]
+# Files placed in the archive next to the executable.
+include = ["compatibility.json", "config.json.example", "LICENSE", "dist/README.zip.txt"]

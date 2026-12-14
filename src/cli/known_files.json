@@ -1,0 +1,196 @@
+{
+  "source_versions": [
+    "1.0.0",
+    "1.1.0",
+    "1.1.1",
+    "1.1.2",
+    "1.2.0",
+    "1.3.0"
+  ],
+  "files": [
+    {
+      "path": ".gitignore",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "LICENSE",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "README.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "artifact_inliner.py",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "bridge_log_file.py",
+      "first_version": "1.3.0"
+    },
+    {
+      "path": "compatibility.json",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "config.json.example",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "config.py",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "crash_diagnostics.py",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "editor_launcher.py",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "editor_probe.py",
+      "first_version": "1.2.0"
+    },
+    {
+      "path": "editor_state.py",
+      "first_version": "1.2.0"
+    },
+    {
+      "path": "http_mcp_client.py",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/SETUP.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/check_guides.py",
+      "first_version": "1.2.0"
+    },
+    {
+      "path": "install/config_file.py",
+      "first_version": "1.2.0"
+    },
+    {
+      "path": "install/deploy_plan.py",
+      "first_version": "1.3.0"
+    },
+    {
+      "path": "install/guides/artifacts.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/command-discovery.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/editor-state-awareness.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/graph-editing.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/identifiers.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/index.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/recovery-and-cleanup.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/safety-and-capabilities.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/scenario.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/usage.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/guides/verification-patterns.md",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/install.cmd",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/install.ps1",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "install/install.sh",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "instance_proof.py",
+      "first_version": "1.2.0"
+    },
+    {
+      "path": "lifecycle_manager.py",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "port_owner.py",
+      "first_version": "1.3.0"
+    },
+    {
+      "path": "pyproject.toml",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "requirements.txt",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "tests/__init__.py",
+      "first_version": "1.1.1"
+    },
+    {
+      "path": "tests/test_artifact_inliner_integration.py",
+      "first_version": "1.1.1"
+    },
+    {
+      "path": "tests/test_artifact_inliner_should_inline.py",
+      "first_version": "1.1.1"
+    },
+    {
+      "path": "tests/test_config_inline_artifacts.py",
+      "first_version": "1.1.1"
+    },
+    {
+      "path": "tests/test_thin_proxy_jsonrpc_conversion.py",
+      "first_version": "1.1.1"
+    },
+    {
+      "path": "tests/test_version_compatibility.py",
+      "first_version": "1.1.1"
+    },
+    {
+      "path": "thin_proxy.py",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "untrusted_text.py",
+      "first_version": "1.3.0"
+    },
+    {
+      "path": "uv.lock",
+      "first_version": "1.0.0"
+    },
+    {
+      "path": "version_compatibility.py",
+      "first_version": "1.1.0"
+    }
+  ]
+}

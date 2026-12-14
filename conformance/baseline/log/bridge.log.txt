@@ -1,0 +1,2 @@
+<TIMESTAMP> INFO bridge_log_file: Bridge log opened (version=1.3.0, pid=<PID>, project=<TEMP>\サンプル 😀\Sample.uproject, port=8765, role=owner).
+<TIMESTAMP> WARNING conformance.baseline: Sample warning with non-ASCII text: テスト

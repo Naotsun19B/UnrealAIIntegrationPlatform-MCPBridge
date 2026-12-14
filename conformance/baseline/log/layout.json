@@ -1,0 +1,5 @@
+{
+  "RelativeDirectory": "<ProjectDirectory>/Saved/UAIP/BridgeLogs",
+  "FileNamePattern": "bridge-<yyyyMMdd>-<HHmmss>-<pid>-<8 hex>.log",
+  "ObservedFileNameShape": "bridge-<date>-<time>-<pid>-<8 hex>.log"
+}

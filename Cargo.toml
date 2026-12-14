@@ -1,0 +1,70 @@
+[workspace]
+members = [".", "test-support/fake-editor"]
+resolver = "2"
+
+[package]
+name = "uaip-mcp-bridge"
+version = "2.0.0-dev"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+description = "MCP bridge for the Unreal AI Integration Platform plugin"
+repository = "https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-MCPBridge"
+readme = "README.md"
+publish = false
+
+[features]
+# Lets the conformance tests make the lifecycle actor panic once. Never enabled in a release.
+panic-injection = []
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+hmac = "0.12"
+sha1 = "0.10"
+subtle = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Threading",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
+] }
+
+[profile.release]
+# The opt-level is left at the Cargo default (3) until the three comparison profiles below
+# have been measured; the winner is then written here.
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+# Comparison profiles for choosing the release opt-level by measurement. Each one differs
+# from `release` in the opt-level only: build with `cargo build --profile release-opt-<x>`.
+[profile.release-opt-3]
+inherits = "release"
+opt-level = 3
+
+[profile.release-opt-s]
+inherits = "release"
+opt-level = "s"
+
+[profile.release-opt-z]
+inherits = "release"
+opt-level = "z"
+
+[profile.dev]
+panic = "unwind"

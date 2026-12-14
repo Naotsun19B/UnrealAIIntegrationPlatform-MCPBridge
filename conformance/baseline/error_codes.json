@@ -1,0 +1,35 @@
+{
+  "_comment": "What the Python bridge reports for the failures whose code the Rust bridge must keep. Read from the Python bridge's forwarding path on 2026-12-14. The Python bridge answers these as an isError result whose body is free text, not as an envelope with an ErrorCode, so the recorded code is null.",
+  "rows": [
+    {
+      "event": "Connection to the editor refused before the request was sent",
+      "pythonErrorCode": null,
+      "pythonShape": "isError result with plain text. The first failure restarts the editor when it is gone and re-sends once. A second failure is reported as 'Connection error after restart: <detail>' or 'Connection error again when the request was re-sent, without a restart: <detail> ...'.",
+      "isSafeToResend": true
+    },
+    {
+      "event": "Connection lost after the request was sent (the editor died or aborted the answer)",
+      "pythonErrorCode": null,
+      "pythonShape": "isError result with plain text. 'The connection to the editor was lost while its answer was being read: <detail> ...' followed by the unconfirmed-outcome advice. No restart or re-send unless the editor port is demonstrably gone.",
+      "isSafeToResend": false
+    },
+    {
+      "event": "Request timed out",
+      "pythonErrorCode": null,
+      "pythonShape": "isError result with plain text. 'The editor did not answer within the request timeout: <detail>' followed by the unconfirmed-outcome advice.",
+      "isSafeToResend": false
+    },
+    {
+      "event": "HTTP 403 from the editor on a forwarded request",
+      "pythonErrorCode": null,
+      "pythonShape": "Not classified. The HTTP status error is not a lifecycle event, so it reaches the catch-all and is reported as 'Internal proxy error: <detail>' with isError set.",
+      "isSafeToResend": false
+    },
+    {
+      "event": "Bridge-composed refusals that do carry an ErrorCode",
+      "pythonErrorCode": ["PreconditionFailed", "InvalidParams"],
+      "pythonShape": "Success false envelope in one text part, built by the bridge itself.",
+      "isSafeToResend": false
+    }
+  ]
+}

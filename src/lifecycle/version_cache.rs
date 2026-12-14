@@ -1,0 +1,104 @@
+//! The cached outcome of the version compatibility check.
+//!
+//! The check asks the editor for its version (an authenticated request), so it is not repeated
+//! for every call. The cache has three states: not checked yet, passed, and failed for good. A
+//! connection failure or a refused token is not an outcome and is never cached. The cache
+//! forgets its answer when a different editor may be behind the port: when the launch
+//! generation advances or the attached peer is replaced.
+
+/// What the cache knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionVerdict {
+    /// The check has not run for the editor behind the port.
+    Unchecked,
+
+    /// The editor is compatible.
+    Passed,
+
+    /// The editor is incompatible; it stays so until a different editor is behind the port.
+    Failed,
+}
+
+/// The version check cache.
+#[derive(Debug)]
+pub(crate) struct VersionCache {
+    /// What the cache currently knows.
+    verdict: VersionVerdict,
+
+    /// The launch generation the verdict was recorded for.
+    generation: u64,
+}
+
+impl VersionCache {
+    /// An empty cache.
+    pub(crate) fn new() -> Self {
+        Self {
+            verdict: VersionVerdict::Unchecked,
+            generation: 0,
+        }
+    }
+
+    /// The verdict for the editor of `launch_generation`. A newer generation resets the cache.
+    pub(crate) fn verdict(&mut self, launch_generation: u64) -> VersionVerdict {
+        if launch_generation != self.generation {
+            self.reset(launch_generation);
+        }
+        self.verdict
+    }
+
+    /// Record the outcome of a check made for `launch_generation`.
+    pub(crate) fn record(&mut self, launch_generation: u64, is_passed: bool) {
+        self.generation = launch_generation;
+        self.verdict = if is_passed {
+            VersionVerdict::Passed
+        } else {
+            VersionVerdict::Failed
+        };
+    }
+
+    /// Forget the verdict because the peer behind the port may have changed.
+    pub(crate) fn reset(&mut self, launch_generation: u64) {
+        self.generation = launch_generation;
+        self.verdict = VersionVerdict::Unchecked;
+    }
+}
+
+impl Default for VersionCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_cache_is_unchecked() {
+        assert_eq!(VersionCache::new().verdict(0), VersionVerdict::Unchecked);
+    }
+
+    #[test]
+    fn a_recorded_outcome_is_kept_for_the_same_generation() {
+        let mut version_cache = VersionCache::new();
+        version_cache.record(1, true);
+        assert_eq!(version_cache.verdict(1), VersionVerdict::Passed);
+        version_cache.record(1, false);
+        assert_eq!(version_cache.verdict(1), VersionVerdict::Failed);
+    }
+
+    #[test]
+    fn a_new_launch_generation_forgets_the_outcome() {
+        let mut version_cache = VersionCache::new();
+        version_cache.record(1, false);
+        assert_eq!(version_cache.verdict(2), VersionVerdict::Unchecked);
+    }
+
+    #[test]
+    fn a_replaced_peer_forgets_the_outcome() {
+        let mut version_cache = VersionCache::new();
+        version_cache.record(3, true);
+        version_cache.reset(3);
+        assert_eq!(version_cache.verdict(3), VersionVerdict::Unchecked);
+    }
+}

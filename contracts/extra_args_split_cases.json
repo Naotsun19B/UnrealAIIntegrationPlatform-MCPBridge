@@ -1,0 +1,172 @@
+{
+  "_comment": "Expected results of splitting the UAIP_EDITOR_EXTRA_ARGS value. Rules: whitespace separates arguments; a double quote toggles quoting and is removed; backslashes and single quotes are literal; an unclosed double quote is an error.",
+  "Cases": [
+    {
+      "Name": "empty",
+      "Input": "",
+      "Expected": []
+    },
+    {
+      "Name": "whitespace only",
+      "Input": "  \t \n ",
+      "Expected": []
+    },
+    {
+      "Name": "single argument",
+      "Input": "-stomp2malloc",
+      "Expected": [
+        "-stomp2malloc"
+      ]
+    },
+    {
+      "Name": "two arguments",
+      "Input": "-a -b",
+      "Expected": [
+        "-a",
+        "-b"
+      ]
+    },
+    {
+      "Name": "runs of whitespace",
+      "Input": "  -a \t  -b\n-c  ",
+      "Expected": [
+        "-a",
+        "-b",
+        "-c"
+      ]
+    },
+    {
+      "Name": "quoted value with space",
+      "Input": "-abslog=\"C:\\My Logs\\Editor.log\"",
+      "Expected": [
+        "-abslog=C:\\My Logs\\Editor.log"
+      ]
+    },
+    {
+      "Name": "quote starts mid-argument",
+      "Input": "pre\"fix and\"post",
+      "Expected": [
+        "prefix andpost"
+      ]
+    },
+    {
+      "Name": "fully quoted argument",
+      "Input": "\"-a b\"",
+      "Expected": [
+        "-a b"
+      ]
+    },
+    {
+      "Name": "empty quoted argument",
+      "Input": "\"\"",
+      "Expected": [
+        ""
+      ]
+    },
+    {
+      "Name": "empty quoted between arguments",
+      "Input": "-a \"\" -b",
+      "Expected": [
+        "-a",
+        "",
+        "-b"
+      ]
+    },
+    {
+      "Name": "adjacent quoted segments",
+      "Input": "\"a b\"\"c d\"",
+      "Expected": [
+        "a bc d"
+      ]
+    },
+    {
+      "Name": "quoted whitespace only",
+      "Input": "\" \"",
+      "Expected": [
+        " "
+      ]
+    },
+    {
+      "Name": "backslashes are literal",
+      "Input": "-path=C:\\dir\\sub\\ -x",
+      "Expected": [
+        "-path=C:\\dir\\sub\\",
+        "-x"
+      ]
+    },
+    {
+      "Name": "trailing backslash before quote",
+      "Input": "-p=\"C:\\dir\\\" -x",
+      "Expected": [
+        "-p=C:\\dir\\",
+        "-x"
+      ]
+    },
+    {
+      "Name": "single quotes have no meaning",
+      "Input": "-a='b c'",
+      "Expected": [
+        "-a='b",
+        "c'"
+      ]
+    },
+    {
+      "Name": "tab inside quotes",
+      "Input": "-a=\"b\tc\"",
+      "Expected": [
+        "-a=b\tc"
+      ]
+    },
+    {
+      "Name": "newline inside quotes",
+      "Input": "-a=\"b\nc\"",
+      "Expected": [
+        "-a=b\nc"
+      ]
+    },
+    {
+      "Name": "equals and colon",
+      "Input": "-ini:Engine:[Section]:Key=Value -Name=Value",
+      "Expected": [
+        "-ini:Engine:[Section]:Key=Value",
+        "-Name=Value"
+      ]
+    },
+    {
+      "Name": "unicode argument",
+      "Input": "-name=日本語 \"パス 名\"",
+      "Expected": [
+        "-name=日本語",
+        "パス 名"
+      ]
+    },
+    {
+      "Name": "unicode whitespace separates",
+      "Input": "-a　-b",
+      "Expected": [
+        "-a",
+        "-b"
+      ]
+    },
+    {
+      "Name": "unclosed quote",
+      "Input": "-a \"b c",
+      "ExpectedError": "UnclosedQuote"
+    },
+    {
+      "Name": "lone quote",
+      "Input": "\"",
+      "ExpectedError": "UnclosedQuote"
+    },
+    {
+      "Name": "three quotes",
+      "Input": "\"a\"b\"",
+      "ExpectedError": "UnclosedQuote"
+    },
+    {
+      "Name": "unclosed quote after complete one",
+      "Input": "\"a\" \"b",
+      "ExpectedError": "UnclosedQuote"
+    }
+  ]
+}

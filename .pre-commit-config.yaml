@@ -1,0 +1,22 @@
+# Local hooks only: no third-party hook repositories are fetched.
+repos:
+  - repo: local
+    hooks:
+      - id: private-scan
+        name: private information shape scan
+        entry: python tools/private_scan.py
+        language: system
+        pass_filenames: true
+        exclude: ^(Cargo\.lock|LICENSE)$
+      - id: cargo-fmt
+        name: cargo fmt --check
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --all-targets --locked -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false

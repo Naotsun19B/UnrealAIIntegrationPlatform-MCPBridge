@@ -1,0 +1,8 @@
+# Link the C runtime statically so the executable needs no Visual C++ redistributable.
+# This is harmless for development builds and tests, so it applies to every build.
+#
+# Path remapping is NOT set here: it needs the absolute build directory, which differs per
+# machine, and a development build keeps its real paths for debuggers. The release workflow
+# sets RUSTFLAGS (which replaces this table, so it repeats the flag below) with the remaps.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

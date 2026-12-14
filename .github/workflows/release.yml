@@ -1,0 +1,132 @@
+name: release
+
+# A tag `v<major>.<minor>.<patch>[-<pre-release>]` builds the Windows executable, packs the
+# archive, publishes its sha256 and a build attestation. Tags are protected by a ruleset, so
+# only an administrator can create one.
+on:
+  push:
+    tags:
+      - "v*"
+
+# Default token permission for every job; the jobs below add only what they need.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: build and pack
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write # request the OIDC token the attestation is signed with
+      attestations: write # store the attestation
+    outputs:
+      archive: ${{ steps.pack.outputs.archive }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against the sources
+        shell: bash
+        run: python -I tools/release_check.py tag --tag "$GITHUB_REF_NAME"
+
+      - name: Install the pinned toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Install the license tools
+        shell: bash
+        run: cargo install --locked cargo-about@0.9.3 cargo-deny@0.22.3
+
+      - name: Check the dependencies
+        shell: bash
+        run: cargo deny check --all-features
+
+      - name: Build the executable
+        shell: bash
+        env:
+          UAIP_BRIDGE_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          # CARGO_ENCODED_RUSTFLAGS (separated by 0x1f, so a path may hold spaces) replaces the
+          # flags of .cargo/config.toml, so crt-static is repeated here. The remaps hide the
+          # runner's directories from panic messages and debug paths.
+          workspace="$(cygpath -m "$GITHUB_WORKSPACE")"
+          cargo_home="$(cygpath -m "${CARGO_HOME:-$USERPROFILE/.cargo}")"
+          rustup_home="$(cygpath -m "${RUSTUP_HOME:-$USERPROFILE/.rustup}")"
+          sep=$'\x1f'
+          export CARGO_ENCODED_RUSTFLAGS="-C${sep}target-feature=+crt-static${sep}--remap-path-prefix=${workspace}=/build${sep}--remap-path-prefix=${cargo_home}=/cargo${sep}--remap-path-prefix=${rustup_home}=/rustup"
+          cargo build --release --locked
+          {
+            echo "WORKSPACE_PATH=${workspace}"
+            echo "CARGO_HOME_PATH=${cargo_home}"
+            echo "RUSTUP_HOME_PATH=${rustup_home}"
+          } >> "$GITHUB_ENV"
+
+      - name: Check that no build path remains in the executable
+        shell: bash
+        run: |
+          python -I tools/release_check.py paths --exe target/release/uaip-mcp-bridge.exe \
+            --forbidden "$WORKSPACE_PATH" --forbidden "$CARGO_HOME_PATH" \
+            --forbidden "$RUSTUP_HOME_PATH" --forbidden "$USERPROFILE" \
+            --forbidden "$GITHUB_WORKSPACE"
+
+      - name: Generate the third-party license notice
+        shell: bash
+        run: cargo about generate --locked --fail dist/about.hbs -o THIRD-PARTY-LICENSES.html
+
+      - name: Pack the archive
+        id: pack
+        shell: bash
+        run: |
+          name="uaip-mcp-bridge-${GITHUB_REF_NAME}-x86_64-pc-windows-msvc"
+          mkdir -p "pack/${name}"
+          cp target/release/uaip-mcp-bridge.exe compatibility.json config.json.example LICENSE \
+            THIRD-PARTY-LICENSES.html "pack/${name}/"
+          cp dist/README.zip.txt "pack/${name}/README.txt"
+          # The archive holds the files at its top level, without a directory.
+          (cd "pack/${name}" && 7z a -tzip -mx=9 "../../${name}.zip" ./* > /dev/null)
+          python -I tools/release_check.py archive --zip "${name}.zip"
+          sha256sum "${name}.zip" > "${name}.zip.sha256"
+          echo "archive=${name}.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the archive
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ steps.pack.outputs.archive }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-files
+          if-no-files-found: error
+          path: |
+            ${{ steps.pack.outputs.archive }}
+            ${{ steps.pack.outputs.archive }}.sha256
+
+  publish:
+    name: publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and attach the files
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+      - name: Create the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=()
+          # A tag with a pre-release part (v2.0.0-rc.1) is published as a pre-release.
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "sha256 of the archive: $(cut -d' ' -f1 ./*.zip.sha256)" \
+            ./*.zip ./*.zip.sha256

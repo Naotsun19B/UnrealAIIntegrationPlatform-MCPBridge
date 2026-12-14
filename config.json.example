@@ -1,0 +1,89 @@
+{
+  "_comment": "Copy this file to config.json (next to uaip-mcp-bridge.exe) and fill in your values. Environment variables take priority over this file. Keys starting with '_' are comments and are ignored. Booleans must be JSON true / false (a string such as \"false\" is an error). The file must be UTF-8 and at most 1 MiB.",
+
+  "_setup_comment": "Run 'uaip-mcp-bridge install' from the extracted archive: it places the executable next to your UAIP plugin, creates config.json with a few defaults, or adds only the top-level keys that are missing from an existing one (values you wrote are never changed, and it only names keys that relax a safety limit or hold a non-boolean value; it does not fix them), and prints the MCP client registration snippet below. A config.json that is not valid JSON is moved aside to config.json.broken.<timestamp> and a new one is written. Both commands also remove the allow_reload_bridge_code setting from config.json. They do not edit any client settings; paste the snippet into your MCP client yourself. 'uaip-mcp-bridge repair' runs the same steps on an existing install and refuses to create a destination that does not exist. Both ask for confirmation first (--yes skips it; --dry-run changes nothing). The executable needs no separate runtime.",
+
+  "_mcp_client_example": {
+    "_comment": "Register the executable itself as the MCP server. No arguments are needed. UAIP_UPROJECT_PATH is required when the plugin is installed in the engine, because every project then shares one config.json.",
+    "mcpServers": {
+      "uaip": {
+        "command": "C:\\path\\to\\UAIPMCPBridge\\uaip-mcp-bridge.exe",
+        "env": {
+          "UAIP_UE_EDITOR_PATH": "C:\\path\\to\\Engine\\Binaries\\Win64\\UnrealEditor.exe",
+          "UAIP_UPROJECT_PATH": "C:\\path\\to\\MyProject.uproject"
+        }
+      }
+    }
+  },
+
+  "editor_path": "C:\\path\\to\\Engine\\Binaries\\Win64\\UnrealEditor.exe",
+  "uproject_path": "C:\\path\\to\\MyProject.uproject",
+  "http_port": 8765,
+  "http_startup_timeout_seconds": 120,
+  "command_timeout_seconds": 180,
+  "log_level": "INFO",
+
+  "_enable_scenario_comment": "Set to true (or set UAIP_ENABLE_SCENARIO=1 in env) to launch the editor with -uaip-enable-scenario so uaip_run_scenario submissions are accepted. Defaults to false.",
+  "enable_scenario": false,
+
+  "_launch_attended_comment": "Set to true (or set UAIP_LAUNCH_ATTENDED=1 in env) to launch the editor without -unattended, so a human can see and interact with modals and prompts. Defaults to false, which keeps -unattended present.",
+  "launch_attended": false,
+
+  "_attach_only_comment": "Set to true (or set UAIP_ATTACH_ONLY=1 in env) for guest mode: this bridge only attaches to an editor that is already running and never launches or restarts one. editor_path is not required in this mode. Defaults to false (owner mode).",
+  "attach_only": false,
+
+  "_role_comment": "Only needed when the editor's [UAIP.Roles] defines at least one role, so role authentication is active. role_name (or UAIP_ROLE_NAME in env) names a role; the bridge then reads its token from Saved/UAIP/Roles/<role_name>.token, lazily, only after the editor answers a request with 401. role_token (or UAIP_ROLE_TOKEN in env) supplies the token value directly and bypasses the file. Leave both empty when no roles are defined.",
+  "role_name": "",
+  "role_token": "",
+
+  "_timeout_profile_comment": "health_poll_interval_seconds < unresponsive_timeout_seconds < command_timeout_seconds must all hold, and unresponsive_timeout_seconds must also be < http_startup_timeout_seconds. Violating this resets all four values to their defaults and logs a warning; it does not fail startup.",
+  "health_poll_interval_seconds": 15,
+  "unresponsive_timeout_seconds": 30,
+
+  "_probe_timeouts_comment": "Per-probe timeouts used when checking whether the editor's port is listening (TCP connect) and whether it answers a ping (HTTP POST /mcp). Kept short so a stuck probe cannot block the bridge for long.",
+  "probe_tcp_timeout_seconds": 1.0,
+  "probe_ping_timeout_seconds": 5.0,
+
+  "_handshake_timeout_comment": "Timeout for HealthCheck, version verification and reload-time ShutdownEditor calls. Must stay below command_timeout_seconds so an unverified peer cannot block the bridge for the full command timeout; a violation resets only this value.",
+  "handshake_timeout_seconds": 10,
+
+  "_scenario_timeout_comment": "Wall-clock cap applied to uaip_run_scenario submissions, matching the scenario route's own 30-minute limit.",
+  "scenario_timeout_seconds": 1800,
+
+  "_artifact_timeout_comment": "Timeout for artifact downloads, kept independent of command execution time since download duration does not track command duration.",
+  "artifact_timeout_seconds": 60,
+
+  "_process_exit_wait_comment": "Upper bound (seconds) the bridge waits for a spawned editor process to exit before giving up.",
+  "process_exit_wait_seconds": 10,
+
+  "_allow_unverified_attach_comment": "Opt-in to attach to an editor whose HealthCheck response lacks a ProjectFilePath field. Defaults to false (fail-secure): without this, the bridge refuses to attach when project identity cannot be verified. Read at startup only.",
+  "allow_unverified_attach": false,
+
+  "_log_to_file_comment": "Set to true (or set UAIP_LOG_TO_FILE=1 in env) to also write the bridge's diagnostic log to a per-process file under <project>/Saved/UAIP/BridgeLogs/. Defaults to false (standard error only). Read at startup only.",
+  "log_to_file": false,
+
+  "_allow_reload_launch_command_comment": "Lowers the bridge's safety posture when true (UAIP_ALLOW_RELOAD_LAUNCH_COMMAND overrides). By default uaip_reload_config cannot change editor_path, the extra launch arguments, enable_scenario or launch_attended; they are fixed when the bridge starts. Read at startup only.",
+  "allow_reload_launch_command": false,
+
+  "_allow_reload_uaip_ini_override_comment": "Lowers the bridge's safety posture when true (UAIP_ALLOW_RELOAD_UAIP_INI_OVERRIDE overrides). By default the extra editor arguments of uaip_reload_config refuse -ini:UAIP: overrides, which can replace the safety policy settings of the next editor launch. With this set they are accepted. It does not let a reload change the extra arguments: that still needs allow_reload_launch_command. Read at startup only.",
+  "allow_reload_uaip_ini_override": false,
+
+  "_allow_reload_engine_command_arguments_comment": "Lowers the bridge's safety posture when true (UAIP_ALLOW_RELOAD_ENGINE_COMMAND_ARGUMENTS overrides). By default the extra editor arguments of uaip_reload_config refuse arguments that make the engine run something: console commands, Python, commandlets, CVar settings, -ini: overrides outside UAIP, plugin loading and the message bus. With this set they are accepted. It does not let a reload change the extra arguments: that still needs allow_reload_launch_command. Read at startup only.",
+  "allow_reload_engine_command_arguments": false,
+
+  "_allow_reload_project_switch_comment": "Lowers the bridge's safety posture when true (UAIP_ALLOW_RELOAD_PROJECT_SWITCH overrides). By default uaip_reload_config cannot change uproject_path, through its UProjectPath argument or through config.json; a reload that would change it is refused and changes nothing. The project decides which Config/DefaultUAIP.ini ([UAIP.SafetyPolicy]) the editor reads, so switching it switches the editor's safety settings. With this set, a reload may switch projects (not while an editor this bridge launched is running). It does not let a reload change editor_path or the extra launch arguments. Read at startup only.",
+  "allow_reload_project_switch": false,
+
+  "_allow_unverified_port_owner_comment": "Lowers the bridge's safety posture when true (UAIP_ALLOW_UNVERIFIED_PORT_OWNER overrides). When the process owning the editor's port cannot be determined, the bridge refuses by default; with this set it falls back to the project-identity check alone. Read at startup only.",
+  "allow_unverified_port_owner": false,
+
+  "_allow_reload_bridge_code_comment": "Accepted and ignored. The bridge is a single executable with no source files to re-read; the setting only exists so a config.json carried over from the Python bridge still loads. The bridge reports it under IgnoredSettings in uaip_get_editor_status. 'uaip-mcp-bridge repair' removes it. Do not set it.",
+  "allow_reload_bridge_code": false,
+
+  "_inline_artifacts_comment": "Control which artifact types are inlined as base64 in the MCP response. All three default to false: read artifacts on demand with the UAIP.Core.Artifacts.GetArtifact command (by ArtifactId) instead. 'image' additionally prevents 'Could not process image' API errors that occur when PNG data accumulates across a long session. Set any of these to true to inline that type.",
+  "inline_artifacts": {
+    "image": false,
+    "json": false,
+    "text": false
+  }
+}
