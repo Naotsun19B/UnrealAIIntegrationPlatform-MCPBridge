@@ -41,11 +41,14 @@ jobs:
 
       - name: Install the license tools
         shell: bash
-        run: cargo install --locked cargo-about@0.9.3 cargo-deny@0.22.3
+        run: |
+          # cargo-about builds its executable only with the cli feature.
+          cargo install --locked cargo-about@0.9.3 --features cli
+          cargo install --locked cargo-deny@0.22.3
 
       - name: Check the dependencies
         shell: bash
-        run: cargo deny check --all-features
+        run: cargo deny --all-features check
 
       - name: Build the executable
         shell: bash
