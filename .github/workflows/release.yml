@@ -94,7 +94,10 @@ jobs:
           sha256sum "${name}.zip" > "${name}.zip.sha256"
           echo "archive=${name}.zip" >> "$GITHUB_OUTPUT"
 
+      # Attestations are unavailable to a private repository on this plan. A pre-release may go
+      # out without one; a stable tag still runs this step and stops the release if it fails.
       - name: Attest the archive
+        if: ${{ !(github.event.repository.private && contains(github.ref_name, '-')) }}
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: ${{ steps.pack.outputs.archive }}
