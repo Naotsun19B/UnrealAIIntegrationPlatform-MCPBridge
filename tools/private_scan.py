@@ -41,14 +41,14 @@ _AUTH_TOKEN_PATTERN: Final = re.compile(r"(?i)((?:bearer|authorization|token)\W{
 # (for example "[.]" instead of an escaped dot), which keeps this file clean
 # under its own scan.
 _PATTERNS: Final[dict[str, re.Pattern[str]]] = {
-    "private_work_directory": re.compile(r"[.]ai-work"),
+    "private_work_directory": re.compile(r"[.](?:ai-work|agents[/\\]{1,2}workflow\b)"),
     "decision_id": re.compile(r"\bD-\d{3}\b"),
     "backlog_id": re.compile(r"\bB-\d{3}\b"),
     "task_id": re.compile(r"\bT-\d{3}\b"),
     "decision_journal_id": re.compile(r"\bDEC-\d{3}\b"),
     "requirement_id": re.compile(r"\b(?:N?FR)-\d+\b"),
     "phase_label": re.compile(r"\bPhase [0-9]\b"),
-    "dated_decision_record": re.compile(r"\b\d{4}-\d{2}-\d{2}-[A-Z]\w+[.]md\b"),
+    "dated_decision_record": re.compile(r"\b\d{4}-\d{2}-\d{2}-(?:[A-Z]\w+|[a-z0-9]+(?:-[a-z0-9]+)*)[.]md\b"),
     "windows_user_home_path": re.compile(r"\b[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}[^/\\\s\"'<>]+"),
     "unix_user_home_path": re.compile(r"(?:^|[\s\"'=(])/(?:home|Users)/[A-Za-z0-9_.-]+/"),
     "drive_absolute_path": re.compile(r"(?:^|[\s\"'=(])[A-Za-z]:[/\\]{1,2}(?:[A-Za-z0-9_. -]+[/\\])"),

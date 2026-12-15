@@ -36,6 +36,13 @@ class PrivateScanTests(unittest.TestCase):
             with self.subTest(pattern_name=pattern_name):
                 self.assertEqual(find_pattern_names(f"// see {text} for details"), [pattern_name])
 
+    def test_workflow_paths_are_reported(self) -> None:
+        """Detect the workflow directory and dated decision records after renaming."""
+        for separator in ("/", "\\", "\\\\"):
+            path_text = separator.join((".agents", "workflow", "knowledge"))
+            self.assertEqual(find_pattern_names(path_text), ["private_work_directory"])
+        self.assertEqual(find_pattern_names("2026-09-25-" + "some-decision.md"), ["dated_decision_record"])
+
     def test_unlisted_drive_path_is_reported(self) -> None:
         """A path that is not an invented example is reported with either separator."""
         for separator in ("/", "\\", "\\\\"):
