@@ -1,0 +1,4 @@
+# Check out every text file with LF on every platform. Files under
+# conformance/baseline/ are compared byte for byte, and several JSON files are
+# embedded into the executable, so a CRLF conversion would change both.
+* text=auto eol=lf
