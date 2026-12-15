@@ -127,10 +127,18 @@ pub(crate) fn has_any_known_file(bridge_directory: &Path) -> bool {
 }
 
 /// Work out what clearing 1.x out of `bridge_directory` would remove. Nothing is changed.
-pub(crate) fn plan_legacy_cleanup(bridge_directory: &Path) -> LegacyCleanupPlan {
+/// `kept_files` names the known files that belong to this release in the folder: a 1.x release
+/// shipped some files under the same names, and those must not be mistaken for leftovers.
+pub(crate) fn plan_legacy_cleanup(
+    bridge_directory: &Path,
+    kept_files: &[&str],
+) -> LegacyCleanupPlan {
     let mut cleanup_plan = LegacyCleanupPlan::default();
     let mut directories: HashSet<PathBuf> = HashSet::new();
     for known_file in known_legacy_files() {
+        if kept_files.contains(&known_file.path.as_str()) {
+            continue;
+        }
         let file_path = bridge_directory.join(&known_file.path);
         let Ok(file_metadata) = fs::symlink_metadata(&file_path) else {
             continue;
@@ -291,7 +299,7 @@ mod tests {
         scratch_directory.write("bridge/.venv/pyvenv.cfg", "");
         let bridge_directory = scratch_directory.directory_path.join("bridge");
 
-        let cleanup_plan = plan_legacy_cleanup(&bridge_directory);
+        let cleanup_plan = plan_legacy_cleanup(&bridge_directory, &[]);
 
         assert_eq!(cleanup_plan.files_to_delete.len(), 2);
         assert!(!cleanup_plan
@@ -316,7 +324,7 @@ mod tests {
         scratch_directory.write("bridge/.venv/pyvenv.cfg", "");
         let bridge_directory = scratch_directory.directory_path.join("bridge");
 
-        let cleanup_outcome = run_legacy_cleanup(&plan_legacy_cleanup(&bridge_directory));
+        let cleanup_outcome = run_legacy_cleanup(&plan_legacy_cleanup(&bridge_directory, &[]));
 
         assert!(cleanup_outcome.failure.is_none());
         assert!(!bridge_directory.join("thin_proxy.py").exists());
@@ -329,7 +337,8 @@ mod tests {
         let scratch_directory = Scratch::new();
         scratch_directory.write("bridge/mine.txt", "");
 
-        let cleanup_plan = plan_legacy_cleanup(&scratch_directory.directory_path.join("bridge"));
+        let cleanup_plan =
+            plan_legacy_cleanup(&scratch_directory.directory_path.join("bridge"), &[]);
 
         assert!(cleanup_plan.is_empty());
     }

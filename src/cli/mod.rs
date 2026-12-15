@@ -12,12 +12,13 @@ mod placement;
 mod repair;
 mod version;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::cli::exit_code::CliExitCode;
 use crate::config::load::{
     default_config_path, load_config, load_config_from_process_environment, process_environment,
-    Config, ConfigValidationError,
+    Config, ConfigLoadStatus, ConfigValidationError,
 };
 use crate::config::pinned::{
     StartupSettings, IGNORED_BRIDGE_CODE_SETTING, SKIP_VERSION_CHECK_ENVVAR,
@@ -131,7 +132,7 @@ fn load_startup_config() -> (Config, Option<ConfigValidationError>, StartupSetti
             eprintln!("{}", load_error.message);
             let startup = StartupSettings::capture(None, &process_environment);
             log_startup_setting_warnings(&startup);
-            (default_values(), Some(load_error), startup)
+            (stand_in_values(&config_path), Some(load_error), startup)
         }
     }
 }
@@ -175,14 +176,25 @@ fn startup_setting_warnings(startup: &StartupSettings) -> Vec<String> {
 
 /// The defaults: loading a file that does not exist, with an empty environment, cannot fail.
 fn default_values() -> Config {
-    match load_config(std::path::Path::new(MISSING_CONFIG_PATH), &|_: &str| None) {
+    match load_config(Path::new(MISSING_CONFIG_PATH), &|_: &str| None) {
         Ok(loaded) => loaded.config,
         Err(load_error) => panic!("default configuration is invalid: {}", load_error.message),
     }
 }
 
+/// The defaults that stand in for a configuration that could not be loaded from `config_path`,
+/// which is still the file to report and to fix.
+fn stand_in_values(config_path: &Path) -> Config {
+    Config {
+        config_source_path: config_path.to_path_buf(),
+        config_load_status: ConfigLoadStatus::Invalid,
+        ..default_values()
+    }
+}
+
 /// Run the MCP server with the configuration found at startup.
 fn serve() -> i32 {
+    log::install_panic_hook();
     let config_path = default_config_path();
     mcp::serve(move || {
         let (startup_config, config_error, startup) = load_startup_config();
@@ -259,5 +271,13 @@ mod tests {
         // Serving fail-closed relies on the defaults being constructible without a file.
         let defaults = default_values();
         assert!(defaults.http_port > 0);
+    }
+
+    #[test]
+    fn the_stand_in_values_name_the_file_that_could_not_be_loaded() {
+        let config_path = Path::new("bridge").join("config.json");
+        let stand_in = stand_in_values(&config_path);
+        assert_eq!(stand_in.config_source_path, config_path);
+        assert_eq!(stand_in.config_load_status.name(), "Invalid");
     }
 }

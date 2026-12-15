@@ -400,17 +400,20 @@ impl HttpClient {
             });
         }
 
-        serde_json::from_slice(&http_response.body).map_err(|parse_error| {
-            if is_timeout_status {
-                HttpError::Status {
-                    status: http_response.status,
-                    body: http_response.body.clone(),
-                }
-            } else {
-                HttpError::InvalidBody {
-                    message: parse_error.to_string(),
-                }
+        let problem = match serde_json::from_slice::<Value>(&http_response.body) {
+            Ok(reply) if reply.get(RESULT_KEY).is_some() || reply.get(ERROR_KEY).is_some() => {
+                return Ok(reply);
             }
+            Ok(_) => "the body is not a JSON-RPC response".to_owned(),
+            Err(parse_error) => parse_error.to_string(),
+        };
+        Err(if is_timeout_status {
+            HttpError::Status {
+                status: http_response.status,
+                body: http_response.body,
+            }
+        } else {
+            HttpError::InvalidBody { message: problem }
         })
     }
 
@@ -848,6 +851,22 @@ mod tests {
             .await
             .expect_err("a body that is not JSON cannot be an answer");
         assert_eq!(http_error.status(), Some(STATUS_GATEWAY_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn a_json_body_that_is_no_rpc_response_is_not_an_answer() {
+        let http_client = HttpClient::new(
+            serve(Script::Respond {
+                status: 200,
+                body: r#"{"Success":false}"#,
+            }),
+            "",
+        );
+        let http_error = http_client
+            .post_mcp(&Value::Null, Credentials::Anonymous, SHORT_TIMEOUT)
+            .await
+            .expect_err("a body without result or error answers nothing");
+        assert!(matches!(http_error, HttpError::InvalidBody { .. }));
     }
 
     #[tokio::test]

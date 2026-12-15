@@ -84,6 +84,8 @@ pub(crate) fn bridge_failure_with(
         ERROR_MESSAGE_KEY.to_owned(),
         json!(sanitize_error_message(error_message)),
     );
+    // Always an object, so a caller can read a key under it without checking the body first.
+    envelope.insert(RESULT_KEY.to_owned(), json!({}));
     envelope.insert(ARTIFACTS_KEY.to_owned(), json!([]));
     for (key, value) in extra {
         envelope.insert(key, value);
@@ -92,10 +94,20 @@ pub(crate) fn bridge_failure_with(
 }
 
 /// An error message without control characters and at most 4096 characters long.
+///
+/// A run of line breaks or tabs becomes one space, so the sentences it separated stay apart.
 fn sanitize_error_message(error_message: &str) -> String {
-    error_message
+    let mut sanitized_message = String::with_capacity(error_message.len());
+    for character in error_message.chars() {
+        if !character.is_control() {
+            sanitized_message.push(character);
+        } else if character.is_whitespace() && !sanitized_message.ends_with(' ') {
+            sanitized_message.push(' ');
+        }
+    }
+    sanitized_message
+        .trim_end()
         .chars()
-        .filter(|character| !character.is_control())
         .take(MAX_ERROR_MESSAGE_CHARACTERS)
         .collect()
 }
@@ -151,6 +163,8 @@ mod tests {
         assert_eq!(body["Success"], false);
         assert_eq!(body["ErrorCode"], "NotAllowed");
         assert_eq!(body["ErrorMessage"], "no");
+        assert_eq!(body["Result"], json!({}));
+        assert_eq!(body["Artifacts"], json!([]));
     }
 
     #[test]
@@ -178,6 +192,12 @@ mod tests {
         let message = body["ErrorMessage"].as_str().unwrap();
         assert!(message.starts_with("ab"));
         assert_eq!(message.chars().count(), 4096);
+    }
+
+    #[test]
+    fn a_line_break_in_a_failure_message_becomes_one_space() {
+        let body = text_of(&bridge_failure("NotAllowed", "One.\r\n\tTwo. \nThree.\n"));
+        assert_eq!(body["ErrorMessage"], "One. Two. Three.");
     }
 
     #[test]

@@ -407,6 +407,13 @@ pub(crate) fn move_damaged_config_aside(config_path: &Path) -> Result<PathBuf, C
     )))
 }
 
+/// Whether the file holds the setting the bridge no longer honours. A file that cannot be used is
+/// reported by the functions that complete it, so it counts as not holding the setting here.
+pub(crate) fn has_ignored_bridge_code_setting(config_path: &Path) -> bool {
+    read_config_object(config_path)
+        .is_ok_and(|(config, _)| config.contains_key(IGNORED_BRIDGE_CODE_SETTING))
+}
+
 /// Remove the setting the bridge no longer honours from the file and return whether it was
 /// there. A missing file is left alone; one that exists but cannot be used is an error.
 pub(crate) fn remove_ignored_bridge_code_setting(

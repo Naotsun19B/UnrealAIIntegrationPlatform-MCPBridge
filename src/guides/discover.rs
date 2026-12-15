@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::platform;
+use crate::platform::descriptor::read_descriptor_text;
 
 /// File name of the plugin descriptor.
 pub(crate) const PLUGIN_DESCRIPTOR_FILE: &str = "UnrealAIIntegrationPlatform.uplugin";
@@ -131,7 +132,7 @@ pub(crate) fn build_layers(uproject_path: &str, editor_path: &str) -> LayerPlan 
         root: project_directory.join(PLUGINS_DIRECTORY),
     });
 
-    let descriptor = fs::read_to_string(uproject)
+    let descriptor = read_descriptor_text(uproject)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     if descriptor.is_none() {

@@ -10,9 +10,12 @@ pub(crate) mod redact;
 pub(crate) mod untrusted;
 
 use std::io::Write;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use crate::platform::{self, LocalTime};
+
+/// Name of the logger that reports panics.
+const PANIC_LOGGER_NAME: &str = "uaip.panic";
 
 /// Severity of a log record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -124,6 +127,58 @@ pub(crate) fn emit(log_level: Level, logger: &str, message: &str) {
     }
 }
 
+/// Where the log of this process can be read, for a message shown to the user.
+pub(crate) fn location() -> String {
+    match lock_state().file.as_ref() {
+        Some(log_file) => log_file.path().display().to_string(),
+        None => "the standard error of this bridge (the MCP server log of the AI tool)".to_owned(),
+    }
+}
+
+/// Log a panic instead of letting the default hook print it. The panic text may hold a value the
+/// bridge was working on, so it goes through the masking every other line goes through.
+pub(crate) fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|panic_info| {
+        let panic_text = panic_info.payload_as_str().unwrap_or("<no text>");
+        let panic_place = panic_info.location().map_or_else(
+            || "an unknown place".to_owned(),
+            |location| format!("{}:{}", location.file(), location.line()),
+        );
+        emit_panic(&panic_message(&panic_place, panic_text));
+    }));
+}
+
+/// The text of a panic record. The mask runs before the escaping, which could split a secret.
+fn panic_message(panic_place: &str, panic_text: &str) -> String {
+    format!(
+        "A panic at {panic_place}: {}",
+        untrusted::describe_untrusted_text(&redact::redact(panic_text))
+    )
+}
+
+/// Write a panic record. The panic may have happened while this thread held the logging state, so
+/// the file is skipped when the state is locked: waiting here would never end.
+fn emit_panic(message: &str) {
+    let line = format_line(
+        &platform::local_time(),
+        Level::Critical,
+        PANIC_LOGGER_NAME,
+        message,
+    );
+    // A closed standard error leaves nowhere to report to, so the result is ignored.
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+    let mut log_state = match STATE.try_lock() {
+        Ok(log_state) => log_state,
+        Err(TryLockError::Poisoned(poison_error)) => poison_error.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    if let Some(log_file) = log_state.file.as_mut() {
+        if log_file.write_line(&line).is_err() {
+            report_output_failure(PANIC_LOGGER_NAME);
+        }
+    }
+}
+
 /// Report a failed file write without echoing the record's content, which the default
 /// reporting of other logging libraries would print unmasked.
 pub(crate) fn report_output_failure(logger: &str) {
@@ -175,6 +230,14 @@ mod tests {
             format_line(&local_time, Level::Warning, "x.y", "hello"),
             "2026-03-09 07:05:04,006 WARNING x.y: hello"
         );
+    }
+
+    #[test]
+    fn a_panic_record_is_masked_and_stays_on_one_line() {
+        let message = panic_message("a.rs:1", "GET http://h/p?secret=1 failed\nnext");
+        assert!(message.starts_with("A panic at a.rs:1: "));
+        assert!(!message.contains("secret=1"));
+        assert!(!message.contains('\n'));
     }
 
     #[test]

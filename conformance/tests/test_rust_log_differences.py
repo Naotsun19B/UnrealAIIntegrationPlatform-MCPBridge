@@ -16,7 +16,7 @@ from typing import Any, Final
 
 import pytest
 
-from harness.bridge_process import BridgeProcess
+from harness.bridge_process import BridgeProcess, parse_envelope
 from harness.fake_ue_server import SHUTDOWN_COMMAND, FakeUeServer
 
 AttachedBridgeFactory = Callable[..., tuple[BridgeProcess, FakeUeServer, Any]]
@@ -83,7 +83,7 @@ def _call_execute(bridge: BridgeProcess, arguments: dict[str, Any]) -> dict[str,
     """Call uaip_execute and return the envelope the bridge put in the text content."""
     response = bridge.request("tools/call", {"name": "uaip_execute", "arguments": arguments})
     assert response is not None
-    return json.loads(response["result"]["content"][0]["text"])
+    return parse_envelope(response["result"]["content"][0]["text"])
 
 
 @pytest.mark.rust_only

@@ -19,6 +19,19 @@ PROTOCOL_VERSION: Final[str] = "2025-06-18"
 DEFAULT_READ_TIMEOUT_SECONDS: Final[float] = 30.0
 
 
+def parse_envelope(text: str) -> dict[str, Any]:
+    """Return the UAIP envelope held in the text content of a tool result.
+
+    The editor's /mcp route puts the envelope of a command into an MCP result, and the bridge passes that whole
+    result on as one text. A forwarded command therefore carries the envelope one level deeper than an answer the
+    bridge composed itself. Both are accepted here.
+    """
+    outer = json.loads(text)
+    if isinstance(outer, dict) and "Success" not in outer and outer.get("content"):
+        return json.loads(outer["content"][0]["text"])
+    return outer
+
+
 class BridgeProcess:
     """A running bridge with its stdin, stdout and stderr connected to the test."""
 
@@ -118,7 +131,7 @@ class BridgeProcess:
         return response
 
     def call_tool(self, name: str, arguments: dict[str, Any], timeout_seconds: float = 120.0) -> dict[str, Any] | None:
-        """Call a tool and return the parsed envelope (the JSON inside content[0].text).
+        """Call a tool and return the parsed UAIP envelope (see parse_envelope).
 
         Returns None when the response carries no text content (for example a JSON-RPC error).
         """
@@ -128,7 +141,7 @@ class BridgeProcess:
         content = response.get("result", {}).get("content", [])
         if not content or content[0].get("type") != "text":
             return None
-        return json.loads(content[0]["text"])
+        return parse_envelope(content[0]["text"])
 
     def close_stdin(self) -> None:
         """Close the bridge's stdin, which is how an MCP client says goodbye."""

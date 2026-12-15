@@ -2,13 +2,16 @@
 //! refusal to a lifecycle error. The platform does the actual process creation.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::load::Config;
+use crate::log;
 use crate::platform::{
-    resolve_path, EditorLaunchRequest, LaunchRefusal, LaunchRefusalKind, LaunchScriptHold,
-    ProcessLauncher,
+    resolve_path, EditorLaunchRequest, LaunchRefusal, LaunchRefusalKind, ProcessLauncher,
 };
+
+/// The logger name these lines are written under.
+const LOGGER: &str = "uaip.lifecycle";
 
 /// The editor argument that enables the UAIP MCP transport.
 const ENABLE_MCP_ARGUMENT: &str = "-uaip-mcp-enable";
@@ -51,6 +54,9 @@ pub(crate) enum LaunchErrorKind {
 
     /// The launched editor exited before it could be verified.
     ProcessExited,
+
+    /// A configuration reload is replacing the values a launch would use.
+    ReloadInProgress,
 
     /// An editor launch is refused while the editor does not answer.
     UnresponsiveEditor,
@@ -154,6 +160,12 @@ pub(crate) fn bridge_arguments(bridge_config: &Config) -> Vec<String> {
     arguments
 }
 
+/// The editor path with links resolved, or as configured when it cannot be resolved.
+fn resolve_editor_path(configured_editor_path: &str) -> PathBuf {
+    resolve_path(Path::new(configured_editor_path))
+        .unwrap_or_else(|_| PathBuf::from(configured_editor_path))
+}
+
 /// Build the launch request. A `=` in the project path is refused here because the editor
 /// would read it as a key/value separator.
 pub(crate) fn build_launch_request(
@@ -179,8 +191,7 @@ pub(crate) fn build_launch_request(
         )
         .refused_by(LaunchRefusalKind::ProjectPathArgument));
     }
-    let editor_path = resolve_path(Path::new(&bridge_config.editor_path))
-        .unwrap_or_else(|_| Path::new(&bridge_config.editor_path).to_path_buf());
+    let editor_path = resolve_editor_path(&bridge_config.editor_path);
     let uproject_path = resolve_path(Path::new(&bridge_config.uproject_path))
         .unwrap_or_else(|_| Path::new(&bridge_config.uproject_path).to_path_buf());
     Ok(EditorLaunchRequest {
@@ -192,25 +203,31 @@ pub(crate) fn build_launch_request(
     })
 }
 
-/// Start the editor through the platform launcher, holding a launch script open when the
-/// editor path is one. A refusal happens before any process exists.
-pub(crate) fn start_editor<L: ProcessLauncher>(
+/// Hold the configured editor path open when it is a launch script, so that its content stays
+/// what it was when the path was configured. Nothing is held for an executable, which would
+/// block engine updates for as long as the bridge runs, nor for an empty path. A script that
+/// cannot be held is only logged: the platform refuses to run it when a launch is asked for.
+pub(crate) fn hold_configured_launch_script<L: ProcessLauncher>(
     launcher: &L,
-    launch_request: &EditorLaunchRequest,
-) -> Result<L::Process, LaunchError> {
-    let mut launch_script_hold = if launcher.should_hold_launch_script(
-        &launch_request.configured_editor_path,
-        &launch_request.editor_path,
-    ) {
-        Some(launcher.hold_launch_script(&launch_request.editor_path)?)
-    } else {
-        None
-    };
-    let result = launcher.launch_editor(launch_request, launch_script_hold.as_ref());
-    if let Some(launch_script_hold) = launch_script_hold.as_mut() {
-        launch_script_hold.close();
+    configured_editor_path: &str,
+) -> Option<L::ScriptHold> {
+    if configured_editor_path.is_empty() {
+        return None;
     }
-    Ok(result?)
+    let editor_path = resolve_editor_path(configured_editor_path);
+    if !launcher.should_hold_launch_script(configured_editor_path, &editor_path) {
+        return None;
+    }
+    match launcher.hold_launch_script(&editor_path) {
+        Ok(script_hold) => Some(script_hold),
+        Err(launch_refusal) => {
+            log::debug(
+                LOGGER,
+                &format!("The launch script is not held: {}", launch_refusal.message),
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]

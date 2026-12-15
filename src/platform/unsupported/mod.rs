@@ -15,6 +15,9 @@ use crate::platform::{
     ProcessLauncher, ProcessQuery,
 };
 
+/// Nothing is forwarded: there is no console notification to receive.
+pub(crate) fn forward_console_close(_on_close: impl Fn() + Send + Sync + 'static) {}
+
 /// A file lock that can never be taken.
 pub(crate) struct UnsupportedFileLock {
     /// Never held; keeps the type from being built outside this module.

@@ -32,7 +32,7 @@ from harness.bridge_target import (
     BridgeTarget,
     TargetUnavailableError,
 )
-from harness.fake_editor import FAKE_EDITOR_EXECUTABLE_NAME
+from harness.fake_editor import FAKE_EDITOR_EXECUTABLE_NAME, RECORD_PATH_VARIABLE, stop_recorded_editor
 from harness.fake_ue_server import FakeUeServer
 from harness.known_differences import DIFFERENCE_MARKER, KNOWN_DIFFERENCES
 from harness.observations import ObservationRecorder
@@ -172,9 +172,19 @@ def observe(request: pytest.FixtureRequest) -> ObservationRecorder:
 
 
 @pytest.fixture
+def editor_record_paths() -> Iterator[list[Path]]:
+    """Record files of the fake editors this test may launch. The editors that wrote one are stopped at the end."""
+    record_paths: list[Path] = []
+    yield record_paths
+    for record_path in record_paths:
+        stop_recorded_editor(record_path)
+
+
+@pytest.fixture
 def start_bridge(
     bridge_target: BridgeTarget,
     panic_injection_bridge_target: BridgeTarget,
+    editor_record_paths: list[Path],
     tmp_path: Path,
 ) -> Iterator[Callable[..., BridgeProcess]]:
     """Factory that installs the selected bridge into a temporary directory and starts it.
@@ -194,6 +204,8 @@ def start_bridge(
         """Start one bridge with a clean environment plus the given overrides."""
         target = (panic_injection_bridge_target if is_panic_injection else bridge_target)
         environment = dict(environment_overrides)
+        if RECORD_PATH_VARIABLE in environment:
+            editor_record_paths.append(Path(environment[RECORD_PATH_VARIABLE]))
         if is_panic_injection:
             environment[_PANIC_INJECTION_VARIABLE] = "1"
         try:
@@ -217,6 +229,7 @@ def start_bridge(
 @pytest.fixture
 def start_bridge_of_kind(
     bridge_target: BridgeTarget,
+    editor_record_paths: list[Path],
     tmp_path: Path,
 ) -> Iterator[Callable[..., BridgeProcess]]:
     """Factory that starts a bridge of a chosen kind, whatever --bridge selected, for the mixed-bridge tests.
@@ -233,6 +246,8 @@ def start_bridge_of_kind(
     ) -> BridgeProcess:
         """Start one bridge of the given kind with a clean environment plus the given overrides."""
         target = dataclasses.replace(bridge_target, kind=kind)
+        if RECORD_PATH_VARIABLE in environment_overrides:
+            editor_record_paths.append(Path(environment_overrides[RECORD_PATH_VARIABLE]))
         try:
             command = target.install(tmp_path / f"{kind}-{len(started)}", config)
         except TargetUnavailableError as error:

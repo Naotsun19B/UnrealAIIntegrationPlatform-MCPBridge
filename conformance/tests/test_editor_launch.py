@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
@@ -15,8 +16,40 @@ from harness.fake_editor import RECORD_PATH_VARIABLE, read_record, write_batch_w
 from harness.observations import ObservationRecorder
 from harness.project_fixture import find_free_port, make_project
 
-# Directory names that stress quoting: a space, and non-ASCII characters including one outside the BMP.
-_PROJECT_DIRECTORY_NAMES: Final = ["Sample", "Sample Project", "サンプル \U0001f600"]
+# Environment variable that delays the fake editor's listening port, in milliseconds.
+LISTEN_DELAY_VARIABLE: Final = "FAKE_EDITOR_LISTEN_DELAY_MS"
+
+# How long the fake editor takes to start in the test that reloads meanwhile, in milliseconds.
+_LISTEN_DELAY_MILLISECONDS: Final = 8000
+
+# Upper bound of an answer that waits for nothing, in seconds. Far below the listen delay.
+_IMMEDIATE_ANSWER_SECONDS: Final = 2.0
+
+# Time the bridge gets to begin the launch, in seconds.
+_LAUNCH_BEGIN_TIMEOUT_SECONDS: Final = 5.0
+
+# JSON-RPC id of the call that makes the bridge launch the editor, apart from the ids the harness counts up.
+_LAUNCHING_CALL_ID: Final = 900
+
+# Directory name with non-ASCII characters, including one outside the BMP.
+_NON_ASCII_DIRECTORY_NAME: Final = "サンプル \U0001f600"
+
+# Directory names that stress quoting: a space, and non-ASCII characters, which only the Rust bridge launches.
+_PROJECT_DIRECTORY_NAMES: Final = [
+    "Sample",
+    "Sample Project",
+    pytest.param(_NON_ASCII_DIRECTORY_NAME, marks=[pytest.mark.rust_only, pytest.mark.difference("X-14")]),
+]
+
+
+def _wait_for_state(bridge: BridgeProcess, state: str) -> None:
+    """Poll the status tool until the lifecycle reports the state."""
+    deadline = time.monotonic() + _LAUNCH_BEGIN_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        status = bridge.call_tool("uaip_get_editor_status", {})
+        if status is not None and status["Result"]["State"] == state:
+            return
+    raise AssertionError(f"the lifecycle did not reach {state}")
 
 
 @pytest.mark.windows_only
@@ -55,6 +88,60 @@ def test_launch_arguments(
     assert arguments[0] == str(project.project_file)
     assert arguments[1:4] == ["-uaip-mcp-enable", f"-uaip-http-port={port}", "-nopause"]
     assert "-unattended" in arguments
+
+
+@pytest.mark.windows_only
+def test_the_batch_wrapper_cannot_be_changed_once_the_bridge_started(
+    start_bridge: Callable[..., BridgeProcess],
+    fake_editor_executable: Path,
+    tmp_path: Path,
+) -> None:
+    """The wrapper is held from the start of the bridge, so writing to it or removing it fails."""
+    project = make_project(tmp_path)
+    wrapper_path = write_batch_wrapper(tmp_path / "launch-editor.bat", fake_editor_executable)
+    bridge = start_bridge(
+        {
+            "UAIP_UPROJECT_PATH": str(project.project_file),
+            "UAIP_HTTP_PORT": str(find_free_port()),
+            "UAIP_UE_EDITOR_PATH": str(wrapper_path),
+        }
+    )
+    bridge.initialize()
+
+    with pytest.raises(PermissionError):
+        wrapper_path.write_bytes(b"rem changed")
+    with pytest.raises(PermissionError):
+        wrapper_path.unlink()
+
+
+@pytest.mark.windows_only
+@pytest.mark.python_only
+@pytest.mark.difference("X-14")
+def test_a_non_ascii_project_path_is_refused(
+    start_bridge: Callable[..., BridgeProcess],
+    fake_editor_executable: Path,
+    tmp_path: Path,
+) -> None:
+    """The Python bridge refuses the path before it starts an editor."""
+    project = make_project(tmp_path, _NON_ASCII_DIRECTORY_NAME)
+    record_path = tmp_path / "editor-record.json"
+    bridge = start_bridge(
+        {
+            "UAIP_UPROJECT_PATH": str(project.project_file),
+            "UAIP_HTTP_PORT": str(find_free_port()),
+            "UAIP_UE_EDITOR_PATH": str(fake_editor_executable),
+            RECORD_PATH_VARIABLE: str(record_path),
+        }
+    )
+    bridge.initialize()
+
+    response = bridge.request(
+        "tools/call", {"name": "uaip_execute", "arguments": {"CommandName": "UAIP.Core.HealthCheck"}}
+    )
+
+    assert response["result"]["isError"] is True
+    assert "unsafe characters" in response["result"]["content"][0]["text"]
+    assert not record_path.exists()
 
 
 @pytest.mark.windows_only
@@ -111,3 +198,47 @@ def test_attended_launch_omits_unattended(
 
     assert envelope is not None and envelope["Success"] is True
     assert "-unattended" not in arguments
+
+
+@pytest.mark.windows_only
+@pytest.mark.rust_only
+@pytest.mark.difference("X-15")
+def test_a_reload_during_a_launch_is_declined_at_once(
+    start_bridge: Callable[..., BridgeProcess],
+    fake_editor_executable: Path,
+    tmp_path: Path,
+) -> None:
+    """A reload does not wait for the launch another call is waiting for, and the launch goes on."""
+    project = make_project(tmp_path)
+    bridge = start_bridge(
+        {
+            "UAIP_UPROJECT_PATH": str(project.project_file),
+            "UAIP_HTTP_PORT": str(find_free_port()),
+            "UAIP_UE_EDITOR_PATH": str(fake_editor_executable),
+            LISTEN_DELAY_VARIABLE: str(_LISTEN_DELAY_MILLISECONDS),
+            RECORD_PATH_VARIABLE: str(tmp_path / "editor-record.json"),
+        }
+    )
+    bridge.initialize()
+    bridge.send(
+        {
+            "jsonrpc": "2.0",
+            "id": _LAUNCHING_CALL_ID,
+            "method": "tools/call",
+            "params": {"name": "uaip_execute", "arguments": {"CommandName": "UAIP.Core.HealthCheck"}},
+        }
+    )
+    _wait_for_state(bridge, "STARTING")
+
+    started_at = time.monotonic()
+    refusal = bridge.call_tool("uaip_reload_config", {})
+    elapsed_seconds = time.monotonic() - started_at
+    launched = bridge.read_response(_LAUNCHING_CALL_ID, 60.0)
+    later_reload = bridge.call_tool("uaip_reload_config", {})
+
+    assert refusal is not None and refusal["Success"] is False
+    assert refusal["ErrorCode"] == "TooManyRequests"
+    assert refusal["Result"]["DeclineReason"] == "EditorLaunchInProgress"
+    assert elapsed_seconds < _IMMEDIATE_ANSWER_SECONDS
+    assert launched is not None and launched["result"]["isError"] is False
+    assert later_reload is not None and later_reload["Success"] is True

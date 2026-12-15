@@ -14,7 +14,7 @@ from typing import Any, Final
 
 import pytest
 
-from harness.bridge_process import BridgeProcess
+from harness.bridge_process import BridgeProcess, parse_envelope
 from harness.fake_ue_server import ARTIFACTS_COMMAND, DISCONNECT_COMMAND, FakeUeServer
 
 AttachedBridgeFactory = Callable[..., tuple[BridgeProcess, FakeUeServer, Any]]
@@ -36,7 +36,11 @@ _SHORT_BUDGET_CONFIG: Final[dict[str, object]] = {
 
 
 def _call_artifacts_command(bridge: BridgeProcess) -> dict[str, Any]:
-    """Call the test command that lists the registered artifacts and return the bridge's envelope."""
+    """Call the test command that lists the registered artifacts and return the MCP result the bridge passed on.
+
+    The inlining keys are added next to the result's content, outside the UAIP envelope, so the outer JSON is
+    returned here.
+    """
     response = bridge.request(
         "tools/call",
         {"name": "uaip_execute", "arguments": {"CommandName": ARTIFACTS_COMMAND, "Params": {}}},
@@ -58,10 +62,10 @@ def test_inline_is_off_by_default(attached_bridge: AttachedBridgeFactory) -> Non
     bridge.initialize()
     server.add_artifact("image/png", _SMALL_BODY)
 
-    envelope = _call_artifacts_command(bridge)
+    forwarded_result = _call_artifacts_command(bridge)
 
-    assert "InlinedArtifacts" not in envelope
-    assert "InlineFailures" not in envelope
+    assert "InlinedArtifacts" not in forwarded_result
+    assert "InlineFailures" not in forwarded_result
 
 
 @pytest.mark.rust_only
@@ -72,9 +76,9 @@ def test_an_image_is_inlined_when_enabled(attached_bridge: AttachedBridgeFactory
     bridge.initialize()
     artifact_id = server.add_artifact("image/png", _SMALL_BODY)
 
-    envelope = _call_artifacts_command(bridge)
+    forwarded_result = _call_artifacts_command(bridge)
 
-    assert envelope["InlinedArtifacts"] == [
+    assert forwarded_result["InlinedArtifacts"] == [
         {
             "ArtifactId": artifact_id,
             "ContentType": "image/png",
@@ -91,11 +95,11 @@ def test_an_svg_image_is_never_inlined(attached_bridge: AttachedBridgeFactory) -
     bridge.initialize()
     artifact_id = server.add_artifact("image/svg+xml", b"<svg xmlns='http://www.w3.org/2000/svg'/>")
 
-    envelope = _call_artifacts_command(bridge)
+    forwarded_result = _call_artifacts_command(bridge)
 
-    assert "InlinedArtifacts" not in envelope
-    assert [failure["ArtifactId"] for failure in envelope["InlineFailures"]] == [artifact_id]
-    assert envelope["InlineFailures"][0]["Reason"] == "ExcludedByPolicy"
+    assert "InlinedArtifacts" not in forwarded_result
+    assert [failure["ArtifactId"] for failure in forwarded_result["InlineFailures"]] == [artifact_id]
+    assert forwarded_result["InlineFailures"][0]["Reason"] == "ExcludedByPolicy"
 
 
 @pytest.mark.rust_only
@@ -114,12 +118,12 @@ def test_a_body_over_ten_mebibytes_is_refused_even_without_a_content_length(
         has_content_length=has_content_length,
     )
 
-    envelope = _call_artifacts_command(bridge)
+    forwarded_result = _call_artifacts_command(bridge)
 
-    assert envelope["Success"] is True
-    assert "InlinedArtifacts" not in envelope
-    assert [failure["ArtifactId"] for failure in envelope["InlineFailures"]] == [artifact_id]
-    assert envelope["InlineFailures"][0]["Reason"] == "TooLarge"
+    assert parse_envelope(json.dumps(forwarded_result))["Success"] is True
+    assert "InlinedArtifacts" not in forwarded_result
+    assert [failure["ArtifactId"] for failure in forwarded_result["InlineFailures"]] == [artifact_id]
+    assert forwarded_result["InlineFailures"][0]["Reason"] == "TooLarge"
 
 
 @pytest.mark.rust_only
@@ -135,7 +139,7 @@ def test_a_connection_lost_after_sending_is_not_resent(attached_bridge: Attached
     )
 
     assert response is not None
-    envelope = json.loads(response["result"]["content"][0]["text"])
+    envelope = parse_envelope(response["result"]["content"][0]["text"])
     assert envelope["Success"] is False
     assert envelope["ErrorCode"] == "ExecutionFailed"
     assert server.commands_seen(DISCONNECT_COMMAND) == 1

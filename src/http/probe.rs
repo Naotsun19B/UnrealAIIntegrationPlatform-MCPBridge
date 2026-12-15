@@ -37,6 +37,33 @@ pub(crate) struct TransportProbeResult {
     pub(crate) ping_status_code: Option<u16>,
 }
 
+/// How a TCP connection attempt to the loopback port ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectOutcome {
+    /// The connection was established.
+    Connected,
+
+    /// The operating system reported an error of this kind.
+    Failed(ErrorKind),
+
+    /// The probe's own time budget ran out before the attempt finished.
+    BudgetElapsed,
+}
+
+/// Whether a connection attempt means the port is listening.
+///
+/// A refusal and any kind of timeout mean nothing listens. Every other error is unexpected
+/// and counts as listening, so a live editor is never torn down on a doubt.
+fn is_listening_after(connect_outcome: ConnectOutcome) -> bool {
+    match connect_outcome {
+        ConnectOutcome::Connected => true,
+        ConnectOutcome::BudgetElapsed => false,
+        ConnectOutcome::Failed(kind) => {
+            kind != ErrorKind::ConnectionRefused && kind != ErrorKind::TimedOut
+        }
+    }
+}
+
 /// Observes transport-level reachability of the editor's HTTP endpoint.
 #[derive(Debug, Clone)]
 pub(crate) struct EditorProbe {
@@ -104,19 +131,22 @@ impl EditorProbe {
     /// Any other error is unexpected, and the safe side to fall on is the one that never
     /// tears down a live editor, so it counts as listening.
     pub(crate) async fn is_tcp_connectable(&self) -> bool {
-        match tokio::time::timeout(
+        let connect_outcome = match tokio::time::timeout(
             self.tcp_timeout,
             TcpStream::connect((LOOPBACK_HOST, self.port)),
         )
         .await
         {
-            Ok(Ok(_stream)) => true,
-            Ok(Err(connect_error)) if connect_error.kind() == ErrorKind::ConnectionRefused => false,
-            Ok(Err(connect_error)) if connect_error.kind() == ErrorKind::TimedOut => {
+            Ok(Ok(_stream)) => ConnectOutcome::Connected,
+            Ok(Err(connect_error)) => ConnectOutcome::Failed(connect_error.kind()),
+            Err(_elapsed) => ConnectOutcome::BudgetElapsed,
+        };
+
+        match connect_outcome {
+            ConnectOutcome::BudgetElapsed | ConnectOutcome::Failed(ErrorKind::TimedOut) => {
                 self.log_tcp_timeout();
-                false
             }
-            Ok(Err(_)) => {
+            ConnectOutcome::Failed(kind) if kind != ErrorKind::ConnectionRefused => {
                 debug(
                     LOGGER,
                     &format!(
@@ -125,13 +155,10 @@ impl EditorProbe {
                         self.port
                     ),
                 );
-                true
             }
-            Err(_elapsed) => {
-                self.log_tcp_timeout();
-                false
-            }
+            ConnectOutcome::Connected | ConnectOutcome::Failed(_) => {}
         }
+        is_listening_after(connect_outcome)
     }
 
     /// Ping `POST /mcp` and report whether an editor answered.
@@ -264,6 +291,29 @@ mod tests {
         let long_result = short_probe.with_ping_timeout(LONG_BUDGET).observe().await;
         assert!(long_result.is_ping_ok);
         assert_eq!(long_result.ping_status_code, Some(STATUS_OK));
+    }
+
+    #[test]
+    fn a_connection_that_times_out_counts_as_not_listening() {
+        assert!(!is_listening_after(ConnectOutcome::BudgetElapsed));
+        assert!(!is_listening_after(ConnectOutcome::Failed(
+            ErrorKind::TimedOut
+        )));
+        assert!(!is_listening_after(ConnectOutcome::Failed(
+            ErrorKind::ConnectionRefused
+        )));
+    }
+
+    #[test]
+    fn a_connection_that_succeeds_or_fails_unexpectedly_counts_as_listening() {
+        // Control: only a timeout or a refusal changes the verdict; the fail-safe side holds.
+        assert!(is_listening_after(ConnectOutcome::Connected));
+        assert!(is_listening_after(ConnectOutcome::Failed(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(is_listening_after(ConnectOutcome::Failed(
+            ErrorKind::ConnectionReset
+        )));
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ import pytest
 
 from harness.bridge_process import BridgeProcess
 from harness.bridge_target import KIND_PYTHON, KIND_RUST, BridgeTarget
-from harness.project_fixture import make_project
+from harness.project_fixture import find_free_port, make_project
 
 pytestmark = [pytest.mark.rust_only, pytest.mark.windows_only, pytest.mark.difference("X-13")]
 
@@ -70,8 +70,16 @@ def test_install_waits_for_the_running_python_bridge_then_replaces_its_files(
     plugin_directory.mkdir(parents=True)
     (plugin_directory / _PLUGIN_DESCRIPTOR_NAME).write_text('{"FileVersion": 3}', encoding="utf-8")
 
-    python_bridge = start_bridge_of_kind(KIND_PYTHON, {"UAIP_UPROJECT_PATH": str(project.project_file)})
-    python_bridge.initialize()
+    # The port is a free one so that the bridge never reaches an editor that runs on the default port.
+    python_bridge = start_bridge_of_kind(
+        KIND_PYTHON,
+        {
+            "UAIP_UPROJECT_PATH": str(project.project_file),
+            "UAIP_HTTP_PORT": str(find_free_port()),
+            "UAIP_ATTACH_ONLY": "1",
+        },
+    )
+    assert python_bridge.initialize() is not None, python_bridge.stderr_text
     destination = tmp_path / f"{KIND_PYTHON}-0" / "bridge"
     assert (destination / "thin_proxy.py").is_file()
 

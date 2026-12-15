@@ -17,6 +17,8 @@ use windows_sys::Win32::Foundation::SYSTEMTIME;
 #[cfg(windows)]
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
+pub(crate) mod descriptor;
+
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -192,6 +194,17 @@ pub(crate) struct DescendantQuery<'a> {
     pub(crate) max_depth: usize,
 }
 
+/// A process that is listed but that the system refuses to open, typically one of another
+/// account. Nothing but its id and image name is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnopenableProcess {
+    /// Its process id.
+    pub(crate) process_id: u32,
+
+    /// Its image name.
+    pub(crate) executable_name: String,
+}
+
 /// Looks processes up. Every answer that cannot be established is an error, which callers
 /// treat as "unconfirmed" and never act on.
 pub(crate) trait ProcessQuery {
@@ -223,6 +236,15 @@ pub(crate) trait ProcessQuery {
         &self,
         name_patterns: &[String],
     ) -> Result<Vec<ProcessIdentity>, PlatformError>;
+
+    /// Every process whose image name matches a pattern and which is missing from
+    /// [`Self::find_live_processes`] because the system refused to open it.
+    fn find_unopenable_processes(
+        &self,
+        _name_patterns: &[String],
+    ) -> Result<Vec<UnopenableProcess>, PlatformError> {
+        Ok(Vec::new())
+    }
 
     /// The command line of the identified process, while it is still that process and
     /// running. `Ok(None)` when it is not (any more); an error when it cannot be read.

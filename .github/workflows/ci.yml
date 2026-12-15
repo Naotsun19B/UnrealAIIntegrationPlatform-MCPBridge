@@ -30,6 +30,8 @@ jobs:
           persist-credentials: false
       - name: Scan tracked files
         run: python3 tools/private_scan.py
+      - name: Check that the scan still detects leaks
+        run: python3 -m unittest discover -s tools/tests
 
   lint:
     name: fmt and clippy
@@ -69,15 +71,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the bridge and the fake editor
         run: cargo build --workspace --locked
-      - name: Run conformance tests when present
-        shell: bash
-        run: |
-          if [ -d conformance ]; then
-            python -m pip install --disable-pip-version-check -r conformance/requirements.txt 2>/dev/null || true
-            python -m pytest conformance -q
-          else
-            echo "conformance directory not present yet; skipped"
-          fi
+      - name: Build the bridge that panics on demand
+        run: cargo build --features panic-injection --target-dir target/panic-injection --locked
+      - name: Install the test dependencies
+        run: python -m pip install --disable-pip-version-check -r conformance/requirements.txt
+      - name: Run the conformance tests
+        run: python -m pytest conformance -q -rs
 
   deny:
     name: cargo-deny

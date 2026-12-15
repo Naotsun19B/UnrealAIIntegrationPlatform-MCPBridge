@@ -14,9 +14,9 @@ use serde_json::json;
 
 use crate::cli::arguments::{parse_common_arguments, resolve_project, CommonArguments};
 use crate::cli::config_file::{
-    inspect_config_file, merge_config_file, move_damaged_config_aside,
-    remove_ignored_bridge_code_setting, ConfigFileError, ConfigMergeReport, ConfigMergeStatus,
-    EditorPathStatus, CONFIG_FILE_NAME,
+    has_ignored_bridge_code_setting, inspect_config_file, merge_config_file,
+    move_damaged_config_aside, remove_ignored_bridge_code_setting, ConfigFileError,
+    ConfigMergeReport, ConfigMergeStatus, EditorPathStatus, CONFIG_FILE_NAME,
 };
 use crate::cli::deploy_plan::{plan_deployment, DeployPlan, DeployRequest, DeploymentRelationship};
 use crate::cli::exit_code::CliExitCode;
@@ -33,7 +33,7 @@ use crate::cli::placement::{
     SelfCheck,
 };
 use crate::cli::version::COMPATIBILITY_FILE_NAME;
-use crate::config::compat::bridge_version;
+use crate::config::compat::{bridge_version, embedded_manifest_text};
 use crate::config::load::config_keys;
 use crate::platform::{self, CurrentProcesses, ProcessQuery};
 
@@ -42,6 +42,13 @@ const LEGACY_GUIDES_RELATIVE_PATH: &str = ".claude/uaip/guides";
 
 /// The tool that serves the guides now.
 const GUIDE_TOOL_NAME: &str = "uaip_read_guide";
+
+/// The files this release writes to a deployment under a name a 1.x release also used.
+const WRITTEN_FILES: &[&str] = &[COMPATIBILITY_FILE_NAME];
+
+/// The files of this release's package whose names a 1.x release also used. They are in the
+/// destination when the package was extracted there.
+const PACKAGE_FILES: &[&str] = &[COMPATIBILITY_FILE_NAME, "config.json.example", "LICENSE"];
 
 /// The name the bridge is registered under in the example.
 const REGISTRATION_SERVER_NAME: &str = "uaip";
@@ -298,7 +305,6 @@ fn run_deploy_steps(
 
     // Step 2 and 3: place the executable and check that it starts.
     prepare_destination(operator_console, &destination)?;
-    copy_compatibility_manifest(deploy_environment, &destination, operator_console);
     if deployment.relationship == DeploymentRelationship::SeparateSource {
         place_and_check_executable(
             deploy_environment,
@@ -310,6 +316,10 @@ fn run_deploy_steps(
         operator_console.say("The executable already runs from the destination: left as it is.");
     }
 
+    // Only now: a failed self-check leaves the 1.x files as they were, and a 1.x release has a
+    // file of this name.
+    write_compatibility_manifest(&destination, operator_console);
+
     // Step 4: the config.
     complete_config(
         &destination.join(CONFIG_FILE_NAME),
@@ -318,7 +328,8 @@ fn run_deploy_steps(
     )?;
 
     // Step 5: what 1.x left.
-    clear_legacy_files(deploy_environment, &destination, operator_console)?;
+    clear_legacy_files(deploy_environment, &deployment, operator_console)?;
+    remove_ignored_setting(&destination.join(CONFIG_FILE_NAME), operator_console);
 
     // Steps 6 and 7 and the registration example.
     print_guide_notice(deploy_environment, operator_console);
@@ -363,11 +374,17 @@ fn require_not_in_use(
     }
 
     operator_console.complain(&format!(
-        "The destination may be in use ({when}); nothing further was changed. Stop these and \
-         run again:"
+        "The destination may be in use ({when}); nothing further was changed. Close the AI tools \
+         that use this bridge, or stop these processes, and run again:"
     ));
     for process_note in in_use_report.notes() {
         operator_console.complain(&format!("  {process_note}"));
+    }
+    if !in_use_report.unreadable.is_empty() {
+        operator_console.complain(
+            "A process that cannot be confirmed may belong to another account; running this \
+             command as an administrator lets it be checked.",
+        );
     }
     Err(CliExitCode::InUse)
 }
@@ -399,6 +416,10 @@ fn show_plan(
         }
     }
 
+    operator_console.say(&format!(
+        "  {COMPATIBILITY_FILE_NAME}: write the one of this version"
+    ));
+
     let config_path = deployment.destination.join(CONFIG_FILE_NAME);
     match inspect_config_file(&config_path, detected_editor_path) {
         Ok(merge_report) => {
@@ -424,26 +445,13 @@ fn show_plan(
         )),
     }
 
-    let cleanup_plan = plan_legacy_cleanup(&deployment.destination);
-    if cleanup_plan.is_empty() {
-        operator_console.say("  1.x files: none found");
-    } else {
+    if has_ignored_bridge_code_setting(&config_path) {
         operator_console.say(&format!(
-            "  1.x files: remove {} known file(s){}",
-            cleanup_plan.files_to_delete.len(),
-            if cleanup_plan.virtual_environment.is_some() {
-                format!(" and the {VIRTUAL_ENVIRONMENT_DIRECTORY_NAME} folder")
-            } else {
-                String::new()
-            }
+            "  {CONFIG_FILE_NAME}: remove a setting the bridge no longer honours"
         ));
     }
-    for skipped_link in &cleanup_plan.skipped_links {
-        operator_console.say(&format!(
-            "  left alone (a link): {}",
-            skipped_link.display()
-        ));
-    }
+
+    show_cleanup_plan(deployment, operator_console);
 
     if deployment
         .uaip_plugin_directory
@@ -454,6 +462,50 @@ fn show_plan(
             "  note: the UAIP plugin is installed in the engine, so this folder is shared by \
              every project that uses that engine.",
         );
+    }
+}
+
+/// Name every file and folder of a 1.x release that will be removed.
+fn show_cleanup_plan(deployment: &DeployPlan, operator_console: &mut Console<'_>) {
+    let cleanup_plan =
+        plan_legacy_cleanup(&deployment.destination, files_of_this_release(deployment));
+    if cleanup_plan.is_empty() {
+        operator_console.say("  1.x files: none found");
+    } else {
+        operator_console.say(&format!(
+            "  1.x files: remove {} known file(s){}:",
+            cleanup_plan.files_to_delete.len(),
+            if cleanup_plan.virtual_environment.is_some() {
+                format!(" and the {VIRTUAL_ENVIRONMENT_DIRECTORY_NAME} folder")
+            } else {
+                String::new()
+            }
+        ));
+        let removed_paths = cleanup_plan
+            .files_to_delete
+            .iter()
+            .chain(cleanup_plan.virtual_environment.iter());
+        for removed_path in removed_paths {
+            let shown_path = removed_path
+                .strip_prefix(&deployment.destination)
+                .unwrap_or(removed_path);
+            operator_console.say(&format!("    {}", shown_path.display()));
+        }
+    }
+    for skipped_link in &cleanup_plan.skipped_links {
+        operator_console.say(&format!(
+            "  left alone (a link): {}",
+            skipped_link.display()
+        ));
+    }
+}
+
+/// The files in the destination that belong to this release although a 1.x release shipped files
+/// of the same names.
+fn files_of_this_release(deployment: &DeployPlan) -> &'static [&'static str] {
+    match deployment.relationship {
+        DeploymentRelationship::SeparateSource => WRITTEN_FILES,
+        DeploymentRelationship::RunsFromDestination => PACKAGE_FILES,
     }
 }
 
@@ -542,31 +594,20 @@ fn prepare_destination(
     }
 }
 
-/// Copy the compatibility manifest that sits next to the running executable. The executable has
-/// the manifest embedded, so a missing or uncopyable file only costs the `version` comparison.
-fn copy_compatibility_manifest(
-    deploy_environment: &DeployEnvironment<'_>,
-    destination: &Path,
-    operator_console: &mut Console<'_>,
-) {
-    let Some(source_directory) = deploy_environment.executable_path.parent() else {
-        return;
-    };
-    let source_path = source_directory.join(COMPATIBILITY_FILE_NAME);
-    let destination_path = destination.join(COMPATIBILITY_FILE_NAME);
-    if source_path == destination_path {
-        return;
-    }
-    if !source_path.is_file() {
+/// Write the compatibility manifest of this version next to the executable. The executable has it
+/// embedded, so a file that cannot be written only costs the `version` comparison.
+fn write_compatibility_manifest(destination: &Path, operator_console: &mut Console<'_>) {
+    let manifest_path = destination.join(COMPATIBILITY_FILE_NAME);
+    if fs::symlink_metadata(&manifest_path).is_ok_and(|metadata| metadata.is_symlink()) {
         operator_console.say(&format!(
-            "{COMPATIBILITY_FILE_NAME} was not found next to this executable and is not copied \
-             (the manifest embedded in the executable is used)."
+            "{COMPATIBILITY_FILE_NAME} is a link and is left alone; the manifest embedded in the \
+             executable is used."
         ));
         return;
     }
-    if let Err(io_error) = fs::copy(&source_path, &destination_path) {
+    if let Err(io_error) = fs::write(&manifest_path, embedded_manifest_text()) {
         operator_console.say(&format!(
-            "{COMPATIBILITY_FILE_NAME} could not be copied ({io_error}); the manifest embedded \
+            "{COMPATIBILITY_FILE_NAME} could not be written ({io_error}); the manifest embedded \
              in the executable is used."
         ));
     }
@@ -587,13 +628,14 @@ fn place_and_check_executable(
         Ok(moved_aside) => moved_aside,
         Err(placement_error) => {
             operator_console.complain(&format!(
-                "The executable could not be placed ({placement_error}); the previous one is \
-                 in place."
+                "The executable could not be placed ({placement_error}); the destination is as \
+                 it was."
             ));
             if placement_error.is_permission_denied() {
                 operator_console.complain(
                     "Run this command as an administrator, or choose another folder with --dest.",
                 );
+                return Err(CliExitCode::MissingPrecondition);
             }
             return Err(CliExitCode::PartialFailure);
         }
@@ -683,10 +725,11 @@ fn describe_config_result(merge_report: &ConfigMergeReport) -> String {
 /// Remove what a 1.x release left, after checking once more that nothing uses it.
 fn clear_legacy_files(
     deploy_environment: &DeployEnvironment<'_>,
-    destination: &Path,
+    deployment: &DeployPlan,
     operator_console: &mut Console<'_>,
 ) -> Result<(), CliExitCode> {
-    let cleanup_plan = plan_legacy_cleanup(destination);
+    let destination = deployment.destination.as_path();
+    let cleanup_plan = plan_legacy_cleanup(destination, files_of_this_release(deployment));
     if cleanup_plan.is_empty() {
         return Ok(());
     }
@@ -703,8 +746,8 @@ fn clear_legacy_files(
         .join("python.exe");
     if is_file_held_open(&virtual_environment_python) {
         operator_console.complain(&format!(
-            "{} is open in another process; the 1.x files were not removed. Stop it and run \
-             again.",
+            "{} is open in another process; the 1.x files were not removed. Close the AI \
+             tools that use this bridge, or stop that process, and run again.",
             virtual_environment_python.display()
         ));
         return Err(CliExitCode::InUse);
@@ -725,8 +768,13 @@ fn clear_legacy_files(
         }
         return Err(CliExitCode::PartialFailure);
     }
+    Ok(())
+}
 
-    match remove_ignored_bridge_code_setting(&destination.join(CONFIG_FILE_NAME)) {
+/// Remove the setting the bridge no longer honours. It is done last, so that a run that stopped
+/// earlier leaves a config a 1.x bridge reads as before.
+fn remove_ignored_setting(config_path: &Path, operator_console: &mut Console<'_>) {
+    match remove_ignored_bridge_code_setting(config_path) {
         Ok(true) => operator_console
             .say("Removed a setting from the config that the bridge no longer honours."),
         Ok(false) => {}
@@ -735,7 +783,6 @@ fn clear_legacy_files(
              {config_error}"
         )),
     }
-    Ok(())
 }
 
 /// Tell the operator that the 1.x guide files are no longer used. They are not deleted.
@@ -750,7 +797,9 @@ fn print_guide_notice(
     if guides_directory.is_dir() {
         operator_console.say(&format!(
             "Note: {} holds guides from the 1.x bridge. They are no longer used and were not \
-             deleted. The bridge now serves the guides itself through {GUIDE_TOOL_NAME}.",
+             deleted. The bridge now serves the guides itself through {GUIDE_TOOL_NAME}. If your \
+             instructions to the AI (CLAUDE.md and the like) point there, change them to use \
+             {GUIDE_TOOL_NAME}.",
             guides_directory.display()
         ));
     }
@@ -1153,6 +1202,9 @@ mod tests {
             .destination
             .join(BRIDGE_EXECUTABLE_FILE_NAME);
         fs::write(&destination_executable, "previous executable").unwrap();
+        let old_manifest = install_fixture
+            .scratch
+            .write("Bridge/compatibility.json", "from 1.x");
 
         let ran = run_flow(
             &install_fixture,
@@ -1168,6 +1220,7 @@ mod tests {
             fs::read_to_string(&destination_executable).unwrap(),
             "previous executable"
         );
+        assert_eq!(fs::read_to_string(&old_manifest).unwrap(), "from 1.x");
         assert!(!install_fixture
             .destination
             .join(NEW_EXECUTABLE_FILE_NAME)

@@ -458,10 +458,8 @@ fn handle_mcp(body: &[u8], shared_state: &SharedState) -> Value {
                 .cloned()
                 .unwrap_or(Value::Null);
             let inner = execute_command(&command_arguments, shared_state);
-            json!({
-                "content": [{ "type": "text", "text": inner.to_string() }],
-                "isError": inner.get(SUCCESS_KEY) == Some(&Value::Bool(false)),
-            })
+            // The editor's /mcp route adds no isError; the bridge reads the failure from the envelope.
+            json!({ "content": [{ "type": "text", "text": inner.to_string() }] })
         }
         _ => {
             return json!({

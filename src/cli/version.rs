@@ -23,6 +23,9 @@ const BUILD_COMMIT: Option<&str> = option_env!("UAIP_BRIDGE_BUILD_COMMIT");
 /// What is printed when the build did not record a commit.
 const UNKNOWN_BUILD_COMMIT: &str = "unknown";
 
+/// What is said about a manifest file whose content is not a valid manifest.
+const INVALID_COPY_DETAIL: &str = "its content is not a valid compatibility manifest";
+
 /// How the manifest file next to the executable compares with the embedded one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CompatibilityCopy {
@@ -137,8 +140,9 @@ pub(crate) fn compare_compatibility_copy(
     match parse_manifest(&content) {
         Ok(copy) if copy == *embedded => CompatibilityCopy::Matches,
         Ok(copy) => CompatibilityCopy::Differs { copy },
-        Err(compatibility_error) => CompatibilityCopy::Unreadable {
-            detail: compatibility_error.to_string(),
+        // The parse error speaks about the embedded manifest, which is not the one that is broken.
+        Err(_) => CompatibilityCopy::Unreadable {
+            detail: INVALID_COPY_DETAIL.to_owned(),
         },
     }
 }

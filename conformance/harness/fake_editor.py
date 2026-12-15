@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Final
 
@@ -28,3 +29,25 @@ def write_batch_wrapper(wrapper_path: Path, fake_editor_executable: Path) -> Pat
 def read_record(record_path: Path) -> dict[str, object]:
     """Read the record file the fake editor wrote at startup (its pid and received arguments)."""
     return json.loads(record_path.read_text(encoding="utf-8"))
+
+
+def stop_recorded_editor(record_path: Path) -> None:
+    """Stop the fake editor that wrote the record file, if there is one and it still runs.
+
+    A bridge that is killed leaves its editor running, so the test that started the editor has to stop it. The
+    image name is checked together with the pid, so a pid that was reused by another program is left alone.
+    """
+    if not record_path.is_file():
+        return
+    subprocess.run(
+        [
+            "taskkill",
+            "/F",
+            "/PID",
+            str(read_record(record_path)["Pid"]),
+            "/FI",
+            f"IMAGENAME eq {FAKE_EDITOR_EXECUTABLE_NAME}",
+        ],
+        capture_output=True,
+        check=False,
+    )

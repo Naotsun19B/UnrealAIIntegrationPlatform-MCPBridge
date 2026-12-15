@@ -16,6 +16,10 @@ use std::time::Duration;
 /// The file name of the bridge executable inside a deployment.
 pub(crate) const BRIDGE_EXECUTABLE_NAME: &str = "uaip-mcp-bridge.exe";
 
+/// The files the zip holds next to the executable whose names a 1.x release also used.
+pub(crate) const PACKAGED_FILE_NAMES: [&str; 3] =
+    ["compatibility.json", "config.json.example", "LICENSE"];
+
 /// The descriptor file that marks a UAIP plugin folder.
 const PLUGIN_DESCRIPTOR_NAME: &str = "UnrealAIIntegrationPlatform.uplugin";
 
@@ -89,6 +93,13 @@ impl Sandbox {
             .expect("the staging folder can be created");
         fs::copy(env!("CARGO_BIN_EXE_uaip-mcp-bridge"), &staged_path)
             .expect("the built executable can be copied");
+        // The other files of the zip that share their name with a file of a 1.x release.
+        for packaged_name in PACKAGED_FILE_NAMES {
+            self.write(
+                &format!("{relative_folder}/{packaged_name}"),
+                "from the new package",
+            );
+        }
         staged_path
     }
 

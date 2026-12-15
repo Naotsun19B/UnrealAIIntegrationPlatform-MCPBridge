@@ -3,6 +3,7 @@
 //! A Windows API that fails is reported as undecidable, and callers treat that as "do not
 //! close and do not launch", never as permission.
 
+mod console;
 mod engine;
 mod launch;
 mod lock;
@@ -24,9 +25,11 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
 };
 
+use crate::platform::descriptor::read_descriptor_text;
 use crate::platform::SmartAppControlState;
 
 // Re-exported for the lifecycle code; not all are referenced yet.
+pub(crate) use self::console::forward_console_close;
 pub(crate) use self::launch::WindowsLauncher;
 pub(crate) use self::lock::WindowsFileLock;
 pub(crate) use self::process::{executable_name_pattern, WindowsProcesses};
@@ -160,10 +163,8 @@ pub(crate) fn installed_editor_for_association(association: &str) -> Option<Path
 /// with. `None` when the file cannot be read, names no usable association, or the engine is
 /// not registered.
 pub(crate) fn installed_editor_for_uproject(uproject_path: &Path) -> Option<PathBuf> {
-    let descriptor_text = std::fs::read_to_string(uproject_path).ok()?;
-    let association =
-        engine::engine_association_from_uproject(descriptor_text.trim_start_matches('\u{feff}'))
-            .ok()?;
+    let descriptor_text = read_descriptor_text(uproject_path).ok()?;
+    let association = engine::engine_association_from_uproject(&descriptor_text).ok()?;
     installed_editor_for_association(&association)
 }
 

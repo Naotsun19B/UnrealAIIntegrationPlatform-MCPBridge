@@ -54,7 +54,9 @@ def test_requests_after_a_panic_are_internal_errors(attached_bridge: AttachedBri
     for envelope in (first_envelope, second_envelope):
         assert envelope is not None
         assert envelope["Success"] is False
-        assert _INTERNAL_ERROR_TEXT in str(envelope)
+        assert envelope["ErrorCode"] == "InternalError"
+        assert envelope["ErrorMessage"] == _INTERNAL_ERROR_TEXT
+        assert envelope["RecommendedAction"].startswith("CHECK BRIDGE LOG: ")
     assert server.commands_seen(_ECHO_COMMAND) == 0, "a request reached the editor after the actor panicked"
 
 
@@ -68,5 +70,7 @@ def test_the_bridge_still_ends_after_a_panic(attached_bridge: AttachedBridgeFact
     exit_code = bridge.wait_exit(_EXIT_TIMEOUT_SECONDS)
 
     assert exit_code is not None, "the bridge kept running after stdin closed"
+    assert "CRITICAL uaip.panic: A panic at " in bridge.stderr_text, "the panic must go through the bridge's own log"
+    assert "RUST_BACKTRACE" not in bridge.stderr_text, "the default panic output is not masked"
     # The editor was attached, not launched by the bridge, so the exit path must not have touched it.
     assert server.commands_seen(_ECHO_COMMAND) == 0

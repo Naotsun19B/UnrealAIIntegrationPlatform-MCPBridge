@@ -57,7 +57,8 @@ pub(crate) struct Shared {
     /// Where `config.json` is read from.
     pub(crate) config_path: PathBuf,
     /// Requests hold it shared; a reload holds it exclusively, so no request runs on a
-    /// half-replaced configuration.
+    /// half-replaced configuration. It is only ever tried, never waited for: a request may hold
+    /// it for as long as an editor takes to start.
     pub(crate) reload_gate: tokio::sync::RwLock<()>,
     /// Counter for the JSON-RPC ids of forwarded requests.
     pub(crate) next_call_id: AtomicU64,

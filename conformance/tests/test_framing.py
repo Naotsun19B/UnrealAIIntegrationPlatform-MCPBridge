@@ -36,14 +36,30 @@ def test_ping_is_answered(attached_bridge: AttachedBridgeFactory) -> None:
     assert response is not None and response.get("result") == {}
 
 
+@pytest.mark.rust_only
+@pytest.mark.difference("X-01")
 def test_unknown_request_method_is_method_not_found(attached_bridge: AttachedBridgeFactory) -> None:
-    """A request with an unknown method gets -32601."""
+    """The Rust bridge answers a request with an unknown method with -32601."""
     bridge, _server, _project = attached_bridge()
     bridge.initialize()
 
     response = bridge.request("no/such/method")
 
     assert response is not None and response["error"]["code"] == -32601
+
+
+@pytest.mark.python_only
+@pytest.mark.difference("X-01")
+def test_unknown_request_method_is_invalid_params_in_the_python_bridge(
+    attached_bridge: AttachedBridgeFactory,
+) -> None:
+    """The MCP SDK under the Python bridge answers a request with an unknown method with -32602."""
+    bridge, _server, _project = attached_bridge()
+    bridge.initialize()
+
+    response = bridge.request("no/such/method")
+
+    assert response is not None and response["error"]["code"] == -32602
 
 
 def test_unknown_notification_is_ignored(attached_bridge: AttachedBridgeFactory) -> None:

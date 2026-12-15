@@ -132,3 +132,33 @@ def test_environment_helper_removes_bridge_settings(monkeypatch: pytest.MonkeyPa
     """The harness never lets the developer's own bridge settings leak into a run."""
     monkeypatch.setenv("UAIP_HTTP_PORT", "1")
     assert "UAIP_HTTP_PORT" not in clean_environment({})
+
+
+@pytest.mark.windows_only
+@pytest.mark.rust_only
+@pytest.mark.difference("X-16")
+def test_ctrl_break_cleans_up_like_the_end_of_stdin(
+    start_bridge: Callable[..., BridgeProcess],
+    fake_editor_executable: Path,
+    tmp_path: Path,
+) -> None:
+    """The bridge handles the notification itself: it exits with 0 and leaves neither the lock nor the record."""
+    project = make_project(tmp_path)
+    bridge = start_bridge(
+        {
+            "UAIP_UPROJECT_PATH": str(project.project_file),
+            "UAIP_HTTP_PORT": str(find_free_port()),
+            "UAIP_UE_EDITOR_PATH": str(fake_editor_executable),
+            RECORD_PATH_VARIABLE: str(tmp_path / "editor-record.json"),
+        },
+        is_new_process_group=True,
+    )
+    assert bridge.initialize() is not None
+    envelope = bridge.call_tool("uaip_execute", {"CommandName": "UAIP.Core.HealthCheck"}, timeout_seconds=180.0)
+    assert envelope is not None and envelope.get("Success") is True
+    assert list(project.directory.rglob("mcp_proxy.lock*"))
+
+    bridge.send_ctrl_break()
+
+    assert bridge.wait_exit(_EXIT_TIMEOUT_SECONDS) == 0
+    assert not list(project.directory.rglob("mcp_proxy.lock*"))

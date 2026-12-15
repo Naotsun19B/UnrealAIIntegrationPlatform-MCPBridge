@@ -11,7 +11,7 @@ mod cli_common;
 
 use std::fs::{self, File};
 
-use cli_common::{HeldProcess, Sandbox, Scenario, BRIDGE_EXECUTABLE_NAME};
+use cli_common::{HeldProcess, Sandbox, Scenario, BRIDGE_EXECUTABLE_NAME, PACKAGED_FILE_NAMES};
 
 /// The setting of an old config that the executable no longer honours.
 const IGNORED_SETTING: &str = "allow_reload_bridge_code";
@@ -77,7 +77,82 @@ fn a_1x_deployment_of_an_engine_installed_plugin_is_migrated_and_the_config_kept
     assert!(cli_run.output.contains("shared by every project"));
     assert!(cli_run.output.contains("UAIP_UPROJECT_PATH"));
     assert!(cli_run.output.contains("1.x bridge"));
+    assert!(cli_run.output.contains("CLAUDE.md"));
     assert!(sandbox.path("home/.claude/uaip/guides/index.md").is_file());
+}
+
+#[test]
+fn the_plan_names_every_file_it_will_remove() {
+    let scenario = Scenario::new("planlist");
+    scenario.write_legacy_file("thin_proxy.py", "# 1.x file");
+    scenario.write_legacy_file("install/install.ps1", "# 1.x file");
+    scenario.write_legacy_file(".venv/pyvenv.cfg", "home = nowhere");
+    scenario.write_legacy_file("my-notes.txt", "kept");
+    scenario.write_legacy_file("config.json", &format!("{{\"{IGNORED_SETTING}\": true}}"));
+
+    let cli_run = scenario.run_command("install", &["--dry-run"]);
+
+    assert_eq!(cli_run.code, 0, "{}", cli_run.output);
+    let plan_lines: Vec<String> = cli_run
+        .output
+        .lines()
+        .map(|line| line.trim().replace('\\', "/"))
+        .collect();
+    for named in ["thin_proxy.py", "install/install.ps1", ".venv"] {
+        assert!(
+            plan_lines.iter().any(|line| line == named),
+            "{named} is not named in: {}",
+            cli_run.output
+        );
+    }
+    assert!(!cli_run.output.contains("my-notes.txt"));
+    assert!(cli_run
+        .output
+        .contains("remove a setting the bridge no longer honours"));
+}
+
+#[test]
+fn the_manifest_the_install_writes_is_not_taken_for_a_1x_file() {
+    let scenario = Scenario::new("manifest");
+
+    let cli_run = scenario.run_command("install", &["--yes"]);
+
+    assert_eq!(cli_run.code, 0, "{}", cli_run.output);
+    assert!(!cli_run.output.contains("of the 1.x installation"));
+    let deployed_executable = scenario.default_destination.join(BRIDGE_EXECUTABLE_NAME);
+    let version = scenario
+        .sandbox
+        .run(&deployed_executable, &["version"], scenario.sandbox.root());
+    assert!(
+        version.output.contains("matches the embedded manifest"),
+        "{}",
+        version.output
+    );
+}
+
+#[test]
+fn repair_keeps_the_files_of_a_package_extracted_into_the_destination() {
+    let scenario = Scenario::new("extracted");
+    let deployed_executable = scenario
+        .sandbox
+        .stage_executable("Game/Plugins/UAIPMCPBridge");
+    scenario.write_legacy_file("thin_proxy.py", "# left over from 1.x");
+    let project_text = scenario.project_file.to_string_lossy().into_owned();
+
+    let cli_run = scenario.sandbox.run(
+        &deployed_executable,
+        &["repair", "--yes", "--project", &project_text],
+        scenario.sandbox.root(),
+    );
+
+    assert_eq!(cli_run.code, 0, "{}", cli_run.output);
+    assert!(!scenario.default_destination.join("thin_proxy.py").exists());
+    for packaged_name in PACKAGED_FILE_NAMES {
+        assert!(
+            scenario.default_destination.join(packaged_name).is_file(),
+            "{packaged_name} was removed"
+        );
+    }
 }
 
 #[test]
@@ -142,10 +217,16 @@ fn a_virtual_environment_python_held_open_stops_the_cleanup_but_keeps_the_new_ex
     let cli_run = scenario.run_command("install", &["--yes"]);
 
     assert_eq!(cli_run.code, 4, "{}", cli_run.output);
-    assert!(scenario
-        .default_destination
-        .join(BRIDGE_EXECUTABLE_NAME)
-        .is_file());
+    // The new executable was placed and self-checked before the clean-up stopped, and it runs.
+    assert!(cli_run.output.contains("Placed "));
+    assert!(!cli_run.output.contains("failed its self-check"));
+    let placed_executable = scenario.default_destination.join(BRIDGE_EXECUTABLE_NAME);
+    assert!(placed_executable.is_file());
+    let placed_run =
+        scenario
+            .sandbox
+            .run(&placed_executable, &["version"], scenario.sandbox.root());
+    assert_eq!(placed_run.code, 0, "{}", placed_run.output);
     assert!(scenario.default_destination.join("thin_proxy.py").is_file());
     assert!(python_path.is_file());
 }

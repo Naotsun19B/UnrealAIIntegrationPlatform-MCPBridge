@@ -321,6 +321,11 @@ pub(crate) fn embedded_manifest() -> Result<CompatibilityManifest, Compatibility
     parse_manifest(EMBEDDED_MANIFEST_JSON)
 }
 
+/// The text of the manifest embedded in this executable, as it is written next to a deployment.
+pub(crate) fn embedded_manifest_text() -> &'static str {
+    EMBEDDED_MANIFEST_JSON
+}
+
 /// This bridge's own version.
 pub(crate) fn bridge_version() -> &'static str {
     env!("CARGO_PKG_VERSION")

@@ -133,6 +133,39 @@ fn exit_code_2_an_unknown_command_is_an_argument_error() {
 }
 
 #[test]
+fn exit_code_2_a_destination_that_refuses_new_files_is_left_as_it_was() {
+    let scenario = Scenario::new("exit2write");
+    scenario.write_legacy_file("thin_proxy.py", "# 1.x entry script");
+    let old_manifest = scenario.write_legacy_file("compatibility.json", "from 1.x");
+    let account = format!(
+        "{}\\{}",
+        std::env::var("USERDOMAIN").expect("USERDOMAIN is set on Windows"),
+        std::env::var("USERNAME").expect("USERNAME is set on Windows")
+    );
+    let change_access = |arguments: &[&str]| {
+        let outcome = Command::new("icacls")
+            .arg(&scenario.default_destination)
+            .args(arguments)
+            .output()
+            .expect("icacls can be started");
+        assert!(outcome.status.success(), "the access list can be changed");
+    };
+    change_access(&["/deny", &format!("{account}:(AD,WD)")]);
+
+    let cli_run = scenario.run_command("install", &["--yes"]);
+
+    change_access(&["/remove:d", &account]);
+    assert_refused(&cli_run);
+    assert!(cli_run.output.contains("administrator"));
+    assert!(cli_run.output.contains("--dest"));
+    assert!(scenario.default_destination.join("thin_proxy.py").is_file());
+    assert_eq!(
+        fs::read_to_string(&old_manifest).expect("the old manifest is readable"),
+        "from 1.x"
+    );
+}
+
+#[test]
 fn exit_code_3_without_a_terminal_and_without_yes_nothing_is_changed() {
     let scenario = Scenario::new("exit3");
 
@@ -159,6 +192,7 @@ fn exit_code_4_a_running_bridge_executable_stops_the_install_before_any_change()
     assert!(cli_run
         .output
         .contains(&format!("PID {}", holder.process_id())));
+    assert!(cli_run.output.contains("Close the AI tools"));
     assert_eq!(
         fs::metadata(&held_executable)
             .expect("the image is still there")
@@ -187,10 +221,16 @@ fn exit_code_5_a_cleanup_that_stops_midway_reports_what_is_left() {
 
     assert_eq!(cli_run.code, 5, "{}", cli_run.output);
     assert!(cli_run.output.contains("not removed"));
-    assert!(scenario
-        .default_destination
-        .join(BRIDGE_EXECUTABLE_NAME)
-        .is_file());
+    // The new executable was placed and checked before the clean-up began, and it runs.
+    assert!(cli_run.output.contains("Placed "));
+    assert!(!cli_run.output.contains("failed its self-check"));
+    let placed_executable = scenario.default_destination.join(BRIDGE_EXECUTABLE_NAME);
+    assert!(placed_executable.is_file());
+    let placed_run =
+        scenario
+            .sandbox
+            .run(&placed_executable, &["version"], scenario.sandbox.root());
+    assert_eq!(placed_run.code, 0, "{}", placed_run.output);
     assert!(!scenario.default_destination.join("config.py").exists());
     assert!(scenario.default_destination.join("thin_proxy.py").is_file());
     assert!(scenario

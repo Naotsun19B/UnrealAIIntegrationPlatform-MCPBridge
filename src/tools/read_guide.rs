@@ -13,7 +13,10 @@ use crate::guides::read::{list_guides, locate_plugin, read_guide, GuideError, Pl
 use crate::log::untrusted::describe_untrusted_text;
 use crate::mcp::dispatch::ToolCall;
 use crate::tools::envelope::{bridge_failure_with, bridge_success, INTERNAL_ERROR_CODE};
-use crate::tools::errors::{INVALID_PARAMS_CODE, POLICY_VIOLATION_CODE, PRECONDITION_FAILED_CODE};
+use crate::tools::errors::{
+    reload_in_progress_failure, INVALID_PARAMS_CODE, POLICY_VIOLATION_CODE,
+    PRECONDITION_FAILED_CODE,
+};
 use crate::tools::Shared;
 
 /// The tool's name.
@@ -60,10 +63,16 @@ const LIST_GUIDES_ACTION: &str =
 const INSTALL_PLUGIN_ACTION: &str = "Make sure the UAIP plugin is installed and enabled for the \
     project, and that UProjectPath is set for the bridge (config.json or UAIP_UPROJECT_PATH).";
 
+/// The next step after guides that are there by rights but cannot be read.
+const CHECK_GUIDES_ACTION: &str = "Check that the Guides directory of the installed UAIP plugin \
+    exists and is readable. Older plugin versions do not ship guides: update the plugin.";
+
 /// Answer one call.
 pub(crate) async fn run(shared_state: &Arc<Shared>, tool_call: ToolCall) -> Value {
     // A reload cannot replace the configuration while this call reads it.
-    let _gate = shared_state.reload_gate.read().await;
+    let Ok(_gate) = shared_state.reload_gate.try_read() else {
+        return reload_in_progress_failure();
+    };
     let bridge_config = shared_state.config_snapshot();
 
     let requested_name = match requested_name(&tool_call.arguments) {
@@ -115,20 +124,34 @@ fn answer(
                     |guide| json!({ GUIDE_NAME_KEY: guide.name, SIZE_BYTES_KEY: guide.size_bytes }),
                 )
                 .collect();
-            Ok(json!({
-                GUIDES_KEY: guide_entries,
-                SOURCE_KEY: source_value(&plugin_source),
-            }))
+            Ok(with_version_mark(
+                json!({
+                    GUIDES_KEY: guide_entries,
+                    SOURCE_KEY: source_value(&plugin_source),
+                }),
+                &plugin_source,
+            ))
         }
         Some(name) => {
             let content = read_guide(&plugin_source, name)?;
-            Ok(json!({
-                GUIDE_NAME_KEY: name,
-                CONTENT_KEY: content,
-                SOURCE_KEY: source_value(&plugin_source),
-            }))
+            Ok(with_version_mark(
+                json!({
+                    GUIDE_NAME_KEY: name,
+                    CONTENT_KEY: content,
+                    SOURCE_KEY: source_value(&plugin_source),
+                }),
+                &plugin_source,
+            ))
         }
     }
+}
+
+/// The result, marked when the plugin version is not a supported one.
+fn with_version_mark(mut result: Value, plugin_source: &PluginSource) -> Value {
+    if plugin_source.is_version_mismatch {
+        result[VERSION_MISMATCH_KEY] = Value::Bool(true);
+    }
+    result
 }
 
 /// The description of where the guides came from.
@@ -148,9 +171,6 @@ fn source_value(plugin_source: &PluginSource) -> Value {
         json!(plugin_source.plugin_version),
     );
     source.insert(OTHER_CANDIDATES_KEY.to_owned(), json!(other_candidates));
-    if plugin_source.is_version_mismatch {
-        source.insert(VERSION_MISMATCH_KEY.to_owned(), Value::Bool(true));
-    }
     Value::Object(source)
 }
 
@@ -167,9 +187,10 @@ fn failure_of(guide_error: &GuideError) -> Value {
         }
         GuideError::PluginNotFound { .. } => (PRECONDITION_FAILED_CODE, INSTALL_PLUGIN_ACTION),
         GuideError::OutsideGuidesDirectory => (POLICY_VIOLATION_CODE, LIST_GUIDES_ACTION),
-        GuideError::TooLarge { .. } | GuideError::NotUtf8 | GuideError::ReadFailed { .. } => {
+        GuideError::TooLarge { .. } | GuideError::NotUtf8 => {
             (PRECONDITION_FAILED_CODE, LIST_GUIDES_ACTION)
         }
+        GuideError::ReadFailed { .. } => (PRECONDITION_FAILED_CODE, CHECK_GUIDES_ACTION),
     };
     let mut extra = Map::new();
     extra.insert(RECOMMENDED_ACTION_KEY.to_owned(), json!(recommended_action));
@@ -226,7 +247,7 @@ mod tests {
         assert_eq!(result[GUIDES_KEY][0][GUIDE_NAME_KEY], "index");
         assert_eq!(result[SOURCE_KEY][PLUGIN_VERSION_KEY], "9.0.0");
         assert_eq!(result[SOURCE_KEY][OTHER_CANDIDATES_KEY], json!([]));
-        assert!(result[SOURCE_KEY].get(VERSION_MISMATCH_KEY).is_none());
+        assert!(result.get(VERSION_MISMATCH_KEY).is_none());
     }
 
     #[test]
@@ -240,7 +261,7 @@ mod tests {
             answer(&uproject.to_string_lossy(), "", Some("index")).expect("the guide is read");
 
         assert_eq!(result[CONTENT_KEY], "index text");
-        assert_eq!(result[SOURCE_KEY][VERSION_MISMATCH_KEY], true);
+        assert_eq!(result[VERSION_MISMATCH_KEY], true);
     }
 
     #[test]

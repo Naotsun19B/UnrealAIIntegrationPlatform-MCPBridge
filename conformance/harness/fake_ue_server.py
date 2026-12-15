@@ -103,6 +103,10 @@ class FakeUeServer:
         # Oldest bridge version the HealthCheck says it accepts. A test may change it while the server runs.
         self.min_bridge_version = FAKE_MIN_BRIDGE_VERSION
 
+        # Whether the instance-proof route exists. A verified proof settles which editor this is, so a test that wants
+        # the project reported by HealthCheck to decide switches the route off, as on an editor without it.
+        self.has_instance_proof = True
+
         # How an accepted RestartEditor attempt ends: RESTART_OUTCOME_PENDING or RESTART_OUTCOME_DECLINED.
         self.restart_outcome = RESTART_OUTCOME_PENDING
 
@@ -289,7 +293,7 @@ class FakeUeServer:
     def route(self, method: str, target: str, body: bytes) -> tuple[int, str, bytes]:
         """Map a request to (status, content type, payload)."""
         parts = urlsplit(target)
-        if method == "GET" and parts.path == "/uaip/instance-proof":
+        if method == "GET" and parts.path == "/uaip/instance-proof" and self.has_instance_proof:
             challenge = parse_qs(parts.query).get("challenge", [""])[0]
             return 200, "application/json", json.dumps(self._instance_proof(challenge)).encode()
         if method == "POST" and parts.path == "/mcp":
@@ -338,10 +342,8 @@ class FakeUeServer:
             }
         elif method == "tools/call":
             inner = self._execute_command(request.get("params", {}).get("arguments", {}))
-            result = {
-                "content": [{"type": "text", "text": json.dumps(inner)}],
-                "isError": inner.get("Success") is False,
-            }
+            # The editor's /mcp route adds no isError; the bridge has to read the failure from the envelope.
+            result = {"content": [{"type": "text", "text": json.dumps(inner)}]}
         else:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}}
         return {"jsonrpc": "2.0", "id": request_id, "result": result}

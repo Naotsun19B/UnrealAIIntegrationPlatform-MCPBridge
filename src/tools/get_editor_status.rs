@@ -19,6 +19,7 @@ use crate::log::redact::redact;
 use crate::platform::LaunchRefusalKind;
 use crate::tools::credentials::project_directory;
 use crate::tools::envelope::bridge_success;
+use crate::tools::errors::lifecycle_stopped_action;
 use crate::tools::executable::REPLACED_NOTE;
 use crate::tools::reload_config::{
     last_reload_apply_failure, last_reload_refusal, RefusalSource, ReloadRefusal,
@@ -355,11 +356,9 @@ const ADVICE_CRASHED_GUEST: &str = concat!(
     "started it to restart it, then retry."
 );
 
-/// Advice when the bridge's editor lifecycle is not running.
-const ADVICE_LIFECYCLE_NOT_RUNNING: &str = concat!(
-    "The bridge's editor lifecycle is not running. Reconnect the MCP client ",
-    "(restart the AI tool)."
-);
+/// The verdict put in front of the message of an unusable configuration. Callers parse the
+/// leading words of the advice, so every advice starts with a verdict.
+const CONFIG_PROBLEM_VERDICT: &str = "CHECK CONFIGURATION: ";
 
 /// Follow-up for a reload refused because of its request arguments.
 const REFUSAL_FOLLOW_UP_REQUEST_ARGUMENTS: &str = concat!(
@@ -516,7 +515,7 @@ pub(crate) async fn run(shared_state: &Arc<Shared>) -> Value {
 }
 
 /// The launch arguments with every registered secret replaced, the way the log shows them.
-fn redact_arguments(arguments: &[String]) -> Vec<String> {
+pub(crate) fn redact_arguments(arguments: &[String]) -> Vec<String> {
     arguments.iter().map(|argument| redact(argument)).collect()
 }
 
@@ -804,11 +803,11 @@ fn recommended_action(
     config_status: ConfigLoadStatus,
 ) -> String {
     if let Some(problem) = config_problem {
-        return problem.to_owned();
+        return format!("{CONFIG_PROBLEM_VERDICT}{problem}");
     }
 
     let Some(lifecycle_status) = lifecycle_status else {
-        return ADVICE_LIFECYCLE_NOT_RUNNING.to_owned();
+        return lifecycle_stopped_action();
     };
 
     let reload_refusal = last_reload_refusal();
@@ -962,7 +961,7 @@ mod tests {
             Some("fix it"),
             ConfigLoadStatus::Loaded,
         );
-        assert_eq!(text, "fix it");
+        assert_eq!(text, "CHECK CONFIGURATION: fix it");
     }
 
     #[test]
@@ -1104,9 +1103,14 @@ mod tests {
         let mut stopped = status(EditorState::Stopped);
         stopped.survivors.is_any_running = true;
         stopped.survivors.record_file_path = "rec.json".to_owned();
-        let text = base(&stopped, &probe(false, false), &facts());
-        assert_ne!(text, ADVICE_STOPPED);
-        assert!(text.contains("rec.json"));
+        let confirmed_text = base(&stopped, &probe(false, false), &facts());
+        assert!(confirmed_text.starts_with("CLOSE THE EDITOR"));
+        assert!(!confirmed_text.contains("rec.json"));
+
+        stopped.survivors.has_unconfirmed = true;
+        let unconfirmed_text = base(&stopped, &probe(false, false), &facts());
+        assert!(unconfirmed_text.starts_with(&confirmed_text));
+        assert!(unconfirmed_text.contains("rec.json"));
     }
 
     /// Answer `uaip_get_editor_status` for a bridge with the default configuration and return
@@ -1115,7 +1119,7 @@ mod tests {
         let current_config = load_config(Path::new("no-such-config-file.json"), &|_: &str| None)
             .expect("a missing config file loads the defaults")
             .config;
-        let (_actor, lifecycle) = LifecycleActor::new(current_config.clone());
+        let (actor, lifecycle) = LifecycleActor::new(current_config.clone());
         let startup = StartupSettings::capture(Some(&current_config), &|_: &str| None);
         let mut shared_state =
             Shared::new(lifecycle, current_config, None, startup, PathBuf::new());
@@ -1123,11 +1127,15 @@ mod tests {
             shared_state.exe = ExeFingerprint::replaced_for_tests();
         }
 
-        let answer = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("a current-thread runtime is built")
-            .block_on(run(&Arc::new(shared_state)));
+            .expect("a current-thread runtime is built");
+        let answer = tokio::task::LocalSet::new().block_on(&runtime, async move {
+            // The status query is answered by the actor, so it has to run.
+            actor.spawn_local();
+            run(&Arc::new(shared_state)).await
+        });
         let envelope: Value = serde_json::from_str(
             answer["content"][0]["text"]
                 .as_str()

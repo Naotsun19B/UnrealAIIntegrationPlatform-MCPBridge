@@ -31,16 +31,15 @@ use crate::mcp::progress::{editor_state_label, run_notifier, NOTIFICATION_INTERV
 use crate::tools::artifacts::{apply_policy, INLINED_ARTIFACTS_KEY};
 use crate::tools::credentials::next_credentials;
 use crate::tools::envelope::{
-    bridge_failure_with, bridge_failure_with_result, bridge_success, editor_reply_to_result,
-    read_uaip_payload, ARTIFACTS_KEY, CONTENT_KEY, ERROR_CODE_KEY, ERROR_MESSAGE_KEY,
-    INTERNAL_ERROR_CODE, RESULT_KEY, SUCCESS_KEY,
+    bridge_failure_with, bridge_success, editor_reply_to_result, read_uaip_payload, ARTIFACTS_KEY,
+    CONTENT_KEY, ERROR_CODE_KEY, ERROR_MESSAGE_KEY, INTERNAL_ERROR_CODE, RESULT_KEY, SUCCESS_KEY,
 };
 use crate::tools::errors::{
     classify_transport_error, describe_connection_error_on_retry, editor_unreachable_failure,
     is_shutdown_connection_drop, jsonrpc_error_failure, launch_error_failure, plain_failure,
-    timeout_failure, transport_failure, unconfirmed_failure, unconfirmed_outcome_text,
-    version_failure, RestartAcrossRequest, RetryDecision, WorkAfterTimeout, DECLINE_REASON_KEY,
-    EXECUTION_FAILED_CODE, NOT_ALLOWED_CODE, PRECONDITION_FAILED_CODE, UNAUTHENTICATED_CODE,
+    reload_in_progress_failure, timeout_failure, transport_failure, unconfirmed_failure,
+    unconfirmed_outcome_text, version_failure, RestartAcrossRequest, RetryDecision,
+    WorkAfterTimeout, EXECUTION_FAILED_CODE, NOT_ALLOWED_CODE, UNAUTHENTICATED_CODE,
 };
 use crate::tools::{lock, Shared};
 
@@ -125,14 +124,6 @@ const MAX_COMMAND_TIMEOUT_SECONDS: f64 = 1800.0;
 /// How much longer than the editor's own window the bridge keeps listening, in seconds, so
 /// the editor's execution-timeout answer arrives before the bridge's read timeout.
 const COMMAND_TIMEOUT_MARGIN_SECONDS: f64 = 60.0;
-
-/// The `DeclineReason` of a version check that failed earlier for this editor.
-const VERSION_DECLINE_REASON: &str = "UaipVersionUnsupported";
-
-/// Said when an earlier check already found the editor's UAIP version incompatible.
-const VERSION_INCOMPATIBLE_CACHED: &str = "UAIP version is incompatible with this Bridge. Restart \
-    the editor after upgrading the UAIP plugin, or update the MCP Bridge to match the installed \
-    UAIP version.";
 
 /// The `TimeoutSeconds` argument when it is a window the editor accepts.
 pub(crate) fn requested_timeout_seconds(arguments: &Value) -> Option<f64> {
@@ -364,14 +355,8 @@ pub(crate) async fn ensure_version_checked(
     }
     match lock(&shared_state.version_cache).verdict(generation) {
         VersionVerdict::Passed => return None,
-        VersionVerdict::Failed => {
-            let mut result = Map::new();
-            result.insert(DECLINE_REASON_KEY.to_owned(), json!(VERSION_DECLINE_REASON));
-            return Some(bridge_failure_with_result(
-                PRECONDITION_FAILED_CODE,
-                VERSION_INCOMPATIBLE_CACHED,
-                result,
-            ));
+        VersionVerdict::Failed(compatibility_error) => {
+            return Some(version_failure(&compatibility_error));
         }
         VersionVerdict::Unchecked => {}
     }
@@ -413,16 +398,10 @@ pub(crate) async fn ensure_version_checked(
     let minimum_bridge = result.get("MinBridgeVersion").and_then(Value::as_str);
     let verdict = check_uaip_version(uaip_version, &compatibility_manifest)
         .and_then(|()| check_bridge_version(bridge_version(), minimum_bridge));
-    match verdict {
-        Ok(()) => {
-            lock(&shared_state.version_cache).record(generation, true);
-            None
-        }
-        Err(compatibility_error) => {
-            lock(&shared_state.version_cache).record(generation, false);
-            Some(version_failure(&compatibility_error))
-        }
-    }
+    lock(&shared_state.version_cache).record(generation, verdict.clone());
+    verdict
+        .err()
+        .map(|compatibility_error| version_failure(&compatibility_error))
 }
 
 /// Whether an editor answer is the editor refusing because a modal dialog blocks it. Every
@@ -662,7 +641,9 @@ pub(crate) async fn forward(
     tool_call: ToolCall,
     timeout: Duration,
 ) -> Value {
-    let _gate = shared_state.reload_gate.read().await;
+    let Ok(_gate) = shared_state.reload_gate.try_read() else {
+        return reload_in_progress_failure();
+    };
     let current_config = shared_state.config_snapshot();
     let ToolCall {
         name,
@@ -834,7 +815,9 @@ pub(crate) async fn forward(
                 ));
             }
             RetryDecision::FailNoRestart => {
-                let restart = restart_across_request(shared_state, &http_error, generation).await;
+                let restart =
+                    restart_across_request(shared_state, &current_config, &http_error, generation)
+                        .await;
                 return transport_failure(&http_error, &restart);
             }
         }
@@ -844,16 +827,27 @@ pub(crate) async fn forward(
 
 /// Bring back an editor this bridge launched after it dropped a request that had been sent,
 /// and say whether that happened. The request itself is never sent again. An editor this
-/// bridge did not launch is left alone and nothing is marked.
+/// bridge did not launch is left alone and nothing is marked; whether it ended is told by its
+/// port.
 async fn restart_across_request(
     shared_state: &Shared,
+    current_config: &Config,
     http_error: &HttpError,
     generation: u64,
 ) -> RestartAcrossRequest {
-    if !matches!(http_error, HttpError::Disconnected { .. })
-        || !is_editor_process_owned(shared_state).await
-    {
+    if !matches!(http_error, HttpError::Disconnected { .. }) {
         return RestartAcrossRequest::NotApplicable;
+    }
+    if !is_editor_process_owned(shared_state).await {
+        return if editor_probe(current_config)
+            .observe()
+            .await
+            .is_port_listening
+        {
+            RestartAcrossRequest::NotApplicable
+        } else {
+            RestartAcrossRequest::EditorEnded
+        };
     }
     let restart_result = match shared_state.lifecycle.request_failed(generation).await {
         Ok(()) => shared_state.lifecycle.ensure_editor().await,
@@ -973,7 +967,7 @@ fn declined_error_message(outcome_message: Option<&str>, remedy: Option<&str>) -
 /// The decline result: the editor refused to restart after it had accepted the request. The
 /// editor's own wording passes through; the verdict names the error when the editor did. The
 /// remedy is not copied as a field of its own: it ends the error message, and the commands it
-/// names are listed with their full names in `SuggestedCommands`.
+/// names are listed with their full names in `Result.SuggestedCommands`.
 fn restart_declined_result(
     attempt: &AcceptedRestart,
     restart_query: &RestartQuery,
@@ -992,6 +986,13 @@ fn restart_declined_result(
         ACCEPTED_RESPONSE_KEY.to_owned(),
         accepted_answer.payload.clone(),
     );
+    let remedy = data
+        .and_then(|data| data.get(REMEDY_KEY))
+        .and_then(Value::as_str);
+    let suggested_commands = remedy.map(commands_named_by_remedy).unwrap_or_default();
+    if !suggested_commands.is_empty() {
+        result.insert(SUGGESTED_COMMANDS_KEY.to_owned(), json!(suggested_commands));
+    }
     let read_outcome_field = |key: &str| {
         data.and_then(|data| data.get(key))
             .cloned()
@@ -1012,17 +1013,10 @@ fn restart_declined_result(
         other => other,
     };
     extra.insert(ERROR_CODE_KEY.to_owned(), outcome_error_code);
-    let remedy = data
-        .and_then(|data| data.get(REMEDY_KEY))
-        .and_then(Value::as_str);
     extra.insert(
         ERROR_MESSAGE_KEY.to_owned(),
         declined_error_message(read_outcome_field("OutcomeErrorMessage").as_str(), remedy),
     );
-    let suggested_commands = remedy.map(commands_named_by_remedy).unwrap_or_default();
-    if !suggested_commands.is_empty() {
-        extra.insert(SUGGESTED_COMMANDS_KEY.to_owned(), json!(suggested_commands));
-    }
     // The inlined artifacts sit in the forwarded result of the accepted answer; they go to the
     // top level of the declined answer's JSON text, where every other response keeps them.
     if let Some(inlined) = accepted_answer
@@ -1210,9 +1204,10 @@ mod tests {
     use super::*;
     use crate::config::load::load_config;
     use crate::config::pinned::StartupSettings;
-    use crate::http::test_server::{serve, Script};
+    use crate::http::test_server::{serve, serve_routes, Reply, Script};
     use crate::lifecycle::actor::LifecycleActor;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
 
     fn default_config() -> Config {
         load_config(Path::new("no-such-config-file.json"), &|_: &str| None)
@@ -1359,9 +1354,10 @@ mod tests {
             json!("The editor did not restart: busy. Save first, then call RestartEditor again.")
         );
         assert_eq!(
-            envelope["SuggestedCommands"],
+            envelope["Result"]["SuggestedCommands"],
             json!(["UAIP.Editor.Workspace.RestartEditor"])
         );
+        assert!(envelope.get("SuggestedCommands").is_none());
         assert_eq!(envelope["Artifacts"], json!([{"Id": "x"}]));
         assert_eq!(envelope["Result"]["DeclineReason"], json!("Busy"));
         assert!(envelope["Result"].get("Remedy").is_none());
@@ -1474,6 +1470,74 @@ mod tests {
             lock(&shared_state.version_cache).verdict(1),
             VersionVerdict::Unchecked
         );
+    }
+
+    /// Forward `command_name` to an attached editor that stopped answering, against a server
+    /// that counts every request it receives. Returns the tool result and that count.
+    fn forward_to_unresponsive_attached_editor(command_name: &str) -> (Value, usize) {
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let counted_requests = Arc::clone(&request_count);
+        let port = serve_routes(Arc::new(move |_| {
+            counted_requests.fetch_add(1, Ordering::SeqCst);
+            Reply {
+                status: 200,
+                content_type: "application/json".to_owned(),
+                body: b"{}".to_vec(),
+                has_content_length: true,
+            }
+        }));
+        let mut current_config = default_config();
+        current_config.http_port = port;
+        let (mut lifecycle_actor, lifecycle) = LifecycleActor::new(current_config.clone());
+        lifecycle_actor.hold_as_unresponsive_attached_editor();
+        let startup = StartupSettings::capture(Some(&current_config), &|_: &str| None);
+        let shared_state = Arc::new(Shared::new(
+            lifecycle,
+            current_config,
+            None,
+            startup,
+            PathBuf::new(),
+        ));
+        let (outbox, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let tool_call = ToolCall {
+            name: NAME.to_owned(),
+            arguments: json!({"CommandName": command_name}),
+            progress_token: None,
+            outbox,
+        };
+
+        let local_set = tokio::task::LocalSet::new();
+        let tool_result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(local_set.run_until(async {
+                lifecycle_actor.spawn_local();
+                forward(&shared_state, tool_call, Duration::from_secs(5)).await
+            }));
+        (tool_result, request_count.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn restart_editor_is_not_forwarded_to_an_unresponsive_editor() {
+        let (tool_result, request_count) =
+            forward_to_unresponsive_attached_editor(RESTART_EDITOR_COMMAND);
+
+        assert_eq!(request_count, 0);
+        // The editor was not launched by this bridge, so no process is touched either.
+        let text = tool_result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("did not launch it"));
+    }
+
+    #[test]
+    fn shutdown_editor_is_not_forwarded_to_an_unresponsive_editor() {
+        let (tool_result, request_count) =
+            forward_to_unresponsive_attached_editor(SHUTDOWN_EDITOR_COMMAND);
+
+        assert_eq!(request_count, 0);
+        // The editor was not launched by this bridge, so no process is touched either.
+        let text = tool_result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("did not launch it"));
     }
 
     #[test]

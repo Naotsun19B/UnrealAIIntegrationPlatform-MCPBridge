@@ -33,7 +33,7 @@ const LOGGER: &str = "instance_proof";
 const PATH_INSTANCE_PROOF: &str = "/uaip/instance-proof";
 
 /// Query parameter that carries the challenge.
-const CHALLENGE_QUERY_PARAM: &str = "challenge";
+pub(crate) const CHALLENGE_QUERY_PARAM: &str = "challenge";
 
 /// Where the editor writes its per-port secret, relative to the project directory.
 const INSTANCE_SECRETS_RELATIVE_DIR: [&str; 3] = ["Saved", "UAIP", "InstanceSecrets"];
@@ -329,7 +329,7 @@ fn read_instance_secret(project_dir: &Path, port: u16) -> Option<String> {
 /// The key is the secret's ASCII bytes and the message is
 /// `"uaip-instance-proof-v1\n" + challenge + "\n" + port + "\n" + mode + "\n" + "true"/"false"`
 /// encoded as UTF-8. The result is lowercase hex.
-fn compute_expected_proof(
+pub(crate) fn compute_expected_proof(
     secret: &str,
     challenge: &str,
     port: u16,
@@ -344,6 +344,14 @@ fn compute_expected_proof(
         HmacSha1::new_from_slice(secret.as_bytes()).expect("HMAC accepts a key of any length");
     mac.update(message.as_bytes());
     to_lower_hex(&mac.finalize().into_bytes())
+}
+
+/// Whether the proof the editor sent equals the locally computed one.
+///
+/// The comparison runs in constant time, so how much of a forged proof matched is not
+/// observable. A proof of another length never matches.
+fn proofs_match(expected_proof: &str, received_proof: &str) -> bool {
+    bool::from(expected_proof.as_bytes().ct_eq(received_proof.as_bytes()))
 }
 
 /// Challenge the editor on `port` and check its signed reply against the local secret.
@@ -517,8 +525,7 @@ pub(crate) async fn verify_instance(
         is_auth_required,
     );
 
-    // Constant time, so how much of a forged proof matched is not observable.
-    if !bool::from(expected_proof.as_bytes().ct_eq(proof.as_bytes())) {
+    if !proofs_match(&expected_proof, proof) {
         return Err(InstanceProofError::new(
             InstanceProofFailure::SignatureMismatch,
             "Proof did not match the locally computed HMAC",
@@ -550,6 +557,9 @@ mod tests {
 
     /// The mode the fake editor reports when a test wants a mismatch.
     const OTHER_MODE: &str = "FullHTTP";
+
+    /// Any port number: the comparison test only needs a proof of the right shape.
+    const PORT_FOR_PROOF_COMPARISON: u16 = 8080;
 
     /// Bytes of one hex-encoded byte.
     const HEX_DIGITS_PER_BYTE: usize = 2;
@@ -658,6 +668,47 @@ mod tests {
             InstanceProofFailure::SecretChanged
         )));
         assert!(!is_explicit_mismatch(None));
+    }
+
+    #[test]
+    fn a_proof_matches_only_an_identical_one() {
+        let expected_proof = compute_expected_proof(
+            &"A".repeat(SECRET_LENGTH),
+            &"b".repeat(CHALLENGE_HEX_LENGTH),
+            PORT_FOR_PROOF_COMPARISON,
+            EXPECTED_MODE,
+            false,
+        );
+        assert!(proofs_match(&expected_proof, &expected_proof.clone()));
+
+        let mut first_byte_differs = expected_proof.clone().into_bytes();
+        first_byte_differs[0] = if first_byte_differs[0] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        let mut last_byte_differs = expected_proof.clone().into_bytes();
+        let last_index = last_byte_differs.len() - 1;
+        last_byte_differs[last_index] = if last_byte_differs[last_index] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        for forged_proof in [first_byte_differs, last_byte_differs] {
+            let forged_proof = String::from_utf8(forged_proof).expect("the proof is ASCII hex");
+            assert!(!proofs_match(&expected_proof, &forged_proof));
+        }
+
+        // A prefix, an extension and an empty proof are different lengths and never match.
+        assert!(!proofs_match(
+            &expected_proof,
+            &expected_proof[..expected_proof.len() - 1]
+        ));
+        assert!(!proofs_match(
+            &expected_proof,
+            &format!("{expected_proof}0")
+        ));
+        assert!(!proofs_match(&expected_proof, ""));
     }
 
     #[test]

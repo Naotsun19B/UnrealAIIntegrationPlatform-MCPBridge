@@ -389,7 +389,7 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// Whether `config.json` existed.
+/// What became of `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigLoadStatus {
     /// The file existed and was parsed.
@@ -397,6 +397,9 @@ pub(crate) enum ConfigLoadStatus {
 
     /// The file did not exist.
     Absent,
+
+    /// The configuration could not be used, and the defaults stand in for it.
+    Invalid,
 }
 
 impl ConfigLoadStatus {
@@ -405,9 +408,13 @@ impl ConfigLoadStatus {
         match self {
             ConfigLoadStatus::Loaded => "Loaded",
             ConfigLoadStatus::Absent => "Absent",
+            ConfigLoadStatus::Invalid => "Invalid",
         }
     }
 }
+
+/// The longest role name the editor accepts, in UTF-16 code units.
+const MAX_ROLE_NAME_LENGTH: usize = 64;
 
 /// The per-project file paths derived from `uproject_path` and `role_name`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -873,6 +880,19 @@ fn read_string_setting(
         .unwrap_or_default())
 }
 
+/// Whether the editor accepts `role_name` as the name of a role.
+///
+/// The name becomes part of the role token file's path, so a separator, a drive or `..` in it
+/// would reach a file outside the roles folder. The rule is the editor's own: a name it does
+/// not accept cannot name a role.
+fn is_valid_role_name(role_name: &str) -> bool {
+    let length = role_name.encode_utf16().count();
+    (1..=MAX_ROLE_NAME_LENGTH).contains(&length)
+        && role_name
+            .chars()
+            .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_'))
+}
+
 /// Whether an environment value turns an opt-in boolean on. `"on"` counts only when
 /// `can_accept_on` is set.
 fn is_truthy(value: &str, can_accept_on: bool) -> bool {
@@ -1185,6 +1205,14 @@ pub(crate) fn load_config(
         config_keys::ROLE_NAME,
         config_path,
     )?;
+    if !role_name.is_empty() && !is_valid_role_name(&role_name) {
+        return Err(invalid_value(
+            config_path,
+            config_keys::ROLE_NAME,
+            "a role name (also one from UAIP_ROLE_NAME) holds only letters, digits, '-' and '_', \
+and at most 64 characters",
+        ));
+    }
     let role_token = read_string_setting(
         environment_lookup,
         environment_variables::ROLE_TOKEN,
@@ -1829,6 +1857,52 @@ mod tests {
             derive_project_paths("D:/Proj/My.uproject", "").role_token_file,
             None
         );
+    }
+
+    #[test]
+    fn a_role_name_that_could_leave_the_roles_folder_is_refused_without_its_value() {
+        for refused_name in [
+            "..",
+            "../hunter2",
+            "..\\\\hunter2",
+            "a/hunter2",
+            "C:hunter2",
+            "hunter2.token",
+            "hunter2 x",
+            "hunter2\\u0000",
+            &"a".repeat(65),
+        ] {
+            let text = format!(r#"{{"role_name": "{refused_name}"}}"#);
+            let refusal = load_json("role-name", &text, &[]).expect_err("the name is refused");
+            assert_eq!(
+                refusal.kind,
+                ConfigErrorKind::InvalidValue,
+                "{refused_name}"
+            );
+            assert!(!format!("{refusal:?}").contains("hunter2"));
+        }
+        assert_eq!(
+            load_json("role-name", "{}", &[("UAIP_ROLE_NAME", "../hunter2")])
+                .expect_err("the variable is checked too")
+                .kind,
+            ConfigErrorKind::InvalidValue
+        );
+        for accepted_name in [
+            "ops",
+            "Read-Only_2",
+            "\u{904b}\u{7528}",
+            &"a".repeat(64),
+            "",
+        ] {
+            let text = format!(r#"{{"role_name": "{accepted_name}"}}"#);
+            assert_eq!(
+                load_json("role-name", &text, &[])
+                    .expect("the name is accepted")
+                    .config
+                    .role_name,
+                accepted_name
+            );
+        }
     }
 
     #[test]

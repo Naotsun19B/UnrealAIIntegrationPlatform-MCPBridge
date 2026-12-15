@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::config::compat::{embedded_manifest, parse_version};
 use crate::guides::discover::{build_layers, discover_plugin, FoundPlugin, PLUGIN_DESCRIPTOR_FILE};
 use crate::platform;
+use crate::platform::descriptor::read_descriptor_text;
 
 /// Directory of the plugin that holds the guides.
 pub(crate) const GUIDES_DIRECTORY: &str = "Guides";
@@ -27,9 +28,6 @@ pub(crate) const MAX_GUIDE_BYTES: u64 = 256 * 1024;
 
 /// The longest guide name, in characters.
 const MAX_GUIDE_NAME_LENGTH: usize = 64;
-
-/// The largest plugin descriptor that is read, in bytes.
-const MAX_DESCRIPTOR_BYTES: u64 = 1024 * 1024;
 
 /// Key of the plugin version in the plugin descriptor.
 const VERSION_NAME_KEY: &str = "VersionName";
@@ -312,14 +310,8 @@ fn is_below_minimum(plugin_version: Option<&str>, minimum_text: &str) -> bool {
 
 /// The `VersionName` of a plugin, when its descriptor is readable.
 fn read_plugin_version(plugin_directory: &Path) -> Option<String> {
-    let descriptor_file = File::open(plugin_directory.join(PLUGIN_DESCRIPTOR_FILE)).ok()?;
-    let mut text = String::new();
-    descriptor_file
-        .take(MAX_DESCRIPTOR_BYTES)
-        .read_to_string(&mut text)
-        .ok()?;
-    let document: Value =
-        serde_json::from_str(text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(&text)).ok()?;
+    let text = read_descriptor_text(&plugin_directory.join(PLUGIN_DESCRIPTOR_FILE)).ok()?;
+    let document: Value = serde_json::from_str(&text).ok()?;
     document
         .get(VERSION_NAME_KEY)
         .and_then(Value::as_str)

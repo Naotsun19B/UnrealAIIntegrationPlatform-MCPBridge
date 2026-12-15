@@ -25,7 +25,9 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
-use crate::platform::{DescendantQuery, PlatformError, ProcessIdentity, ProcessQuery};
+use crate::platform::{
+    DescendantQuery, PlatformError, ProcessIdentity, ProcessQuery, UnopenableProcess,
+};
 
 /// Size of the buffer an image path is read into, in UTF-16 units (the longest path Windows
 /// allows).
@@ -353,6 +355,27 @@ impl<Q: Fn(u32) -> Result<ProcessTimes, QueryFailure>> ProcessTree<Q> {
         live
     }
 
+    /// Every process whose image name matches a pattern and which could not be opened.
+    fn find_unopenable_processes(&self, name_patterns: &[String]) -> Vec<UnopenableProcess> {
+        let mut unopenable: Vec<UnopenableProcess> = self
+            .entries
+            .values()
+            .filter(|process_entry| !ROOT_PROCESS_IDS.contains(&process_entry.process_id))
+            .filter(|process_entry| {
+                is_matching_any_pattern(&process_entry.executable_name, name_patterns)
+            })
+            .filter(|process_entry| {
+                self.query(process_entry.process_id) == Err(QueryFailure::Denied)
+            })
+            .map(|process_entry| UnopenableProcess {
+                process_id: process_entry.process_id,
+                executable_name: process_entry.executable_name.clone(),
+            })
+            .collect();
+        unopenable.sort_by_key(|unopenable_process| unopenable_process.process_id);
+        unopenable
+    }
+
     /// Open the process, or answer from the cache when it was opened before.
     fn query(&self, process_id: u32) -> Result<ProcessTimes, QueryFailure> {
         if let Some(answer) = self.cache.borrow().get(&process_id) {
@@ -462,6 +485,13 @@ impl ProcessQuery for WindowsProcesses {
         name_patterns: &[String],
     ) -> Result<Vec<ProcessIdentity>, PlatformError> {
         Ok(snapshot_tree()?.find_live_processes(name_patterns))
+    }
+
+    fn find_unopenable_processes(
+        &self,
+        name_patterns: &[String],
+    ) -> Result<Vec<UnopenableProcess>, PlatformError> {
+        Ok(snapshot_tree()?.find_unopenable_processes(name_patterns))
     }
 
     fn read_command_line(
@@ -888,6 +918,37 @@ mod tests {
                 _ => Err(QueryFailure::Gone),
             },
         )
+    }
+
+    #[test]
+    fn a_process_that_refuses_to_be_opened_is_reported_apart_from_the_live_ones() {
+        let process_tree = ProcessTree::new(
+            vec![
+                entry(100, 1, "python.exe"),
+                entry(200, 1, "py.exe"),
+                entry(300, 1, "python.exe"),
+                entry(400, 1, "services.exe"),
+            ],
+            |process_id| match process_id {
+                100 => running(10),
+                300 => Err(QueryFailure::Gone),
+                _ => Err(QueryFailure::Denied),
+            },
+        );
+        let name_patterns = patterns(&["py*.exe"]);
+
+        let live = process_tree.find_live_processes(&name_patterns);
+        let unopenable = process_tree.find_unopenable_processes(&name_patterns);
+
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].process_id, 100);
+        assert_eq!(
+            unopenable,
+            vec![UnopenableProcess {
+                process_id: 200,
+                executable_name: "py.exe".to_owned(),
+            }]
+        );
     }
 
     #[test]

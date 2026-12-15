@@ -111,8 +111,17 @@ pub(crate) async fn next_credentials(current_config: &Config) -> Credentials {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+
     use super::*;
     use crate::config::load::{load_config, Secret};
+    use crate::http::instance_proof::{
+        compute_expected_proof, instance_secret_path, CHALLENGE_QUERY_PARAM,
+    };
+    use crate::http::test_server::{serve_routes, Reply, RequestHead};
 
     fn base_config() -> Config {
         load_config(Path::new("no-such-config-file.json"), &|_: &str| None)
@@ -152,5 +161,136 @@ mod tests {
         current_config.role_name = "agent".to_owned();
         current_config.role_token_file = "no-such-dir/agent.token".to_owned();
         assert_eq!(resolve_role_bearer_token(&current_config), "");
+    }
+
+    /// The secret the editor and the bridge share in the tests.
+    const SHARED_SECRET: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90";
+
+    /// A different secret of the valid shape, used by an editor that is not this project's.
+    const FOREIGN_SECRET: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+
+    /// The role token the bridge is configured with.
+    const ROLE_TOKEN: &str = "role-token-for-the-test";
+
+    /// Budget for one proof request, in seconds.
+    const PROOF_TIMEOUT_SECONDS: u64 = 5;
+
+    /// An editor on loopback that signs the proof with `signing_secret`, the bridge's config
+    /// for it, and the requests it saw.
+    struct EditorFixture {
+        /// Configuration that names the editor's port and a project holding `SHARED_SECRET`.
+        current_config: Config,
+
+        /// Every request the editor received, in order.
+        seen_requests: Arc<Mutex<Vec<RequestHead>>>,
+
+        /// Project directory holding the secret file; removed when the fixture is dropped.
+        project_dir: PathBuf,
+    }
+
+    impl EditorFixture {
+        /// Start an editor that signs its proofs with `signing_secret`.
+        fn start(signing_secret: &'static str) -> Self {
+            let port_cell = Arc::new(AtomicU16::new(0));
+            let seen_requests = Arc::new(Mutex::new(Vec::new()));
+            let handler_port = Arc::clone(&port_cell);
+            let handler_requests = Arc::clone(&seen_requests);
+            let port = serve_routes(Arc::new(move |request_head: &RequestHead| {
+                handler_requests.lock().unwrap().push(request_head.clone());
+                let challenge = request_head
+                    .target
+                    .split(&format!("{CHALLENGE_QUERY_PARAM}="))
+                    .nth(1)
+                    .unwrap_or("");
+                let port = handler_port.load(Ordering::SeqCst);
+                let proof =
+                    compute_expected_proof(signing_secret, challenge, port, EXPECTED_MODE, false);
+                let body = json!({
+                    "Algorithm": "HMAC-SHA1",
+                    "Version": 1,
+                    "Port": port,
+                    "Mode": EXPECTED_MODE,
+                    "AuthRequired": false,
+                    "Proof": proof,
+                });
+                Reply {
+                    status: 200,
+                    content_type: "application/json".to_owned(),
+                    body: body.to_string().into_bytes(),
+                    has_content_length: true,
+                }
+            }));
+            port_cell.store(port, Ordering::SeqCst);
+
+            let project_dir = std::env::temp_dir().join(format!(
+                "uaip_bridge_credentials_{}_{port}",
+                std::process::id()
+            ));
+            let secret_path = instance_secret_path(&project_dir, port);
+            std::fs::create_dir_all(secret_path.parent().expect("the secret path has a parent"))
+                .expect("the temporary secret directory can be created");
+            std::fs::write(&secret_path, SHARED_SECRET).expect("the secret can be written");
+
+            let mut current_config = base_config();
+            current_config.http_port = port;
+            current_config.uproject_path = project_dir
+                .join("Test.uproject")
+                .to_string_lossy()
+                .into_owned();
+            current_config.role_name = "agent".to_owned();
+            current_config.role_token = Secret::new(ROLE_TOKEN.to_owned());
+            current_config.handshake_timeout_seconds = PROOF_TIMEOUT_SECONDS;
+            Self {
+                current_config,
+                seen_requests,
+                project_dir,
+            }
+        }
+
+        /// The `Authorization` headers of every request the editor has seen.
+        fn seen_authorizations(&self) -> Vec<Option<String>> {
+            self.seen_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request_head| request_head.authorization.clone())
+                .collect()
+        }
+    }
+
+    impl Drop for EditorFixture {
+        fn drop(&mut self) {
+            // Cleanup of a temporary directory is best effort.
+            let _ = std::fs::remove_dir_all(&self.project_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_editor_that_fails_its_proof_gets_no_token() {
+        let editor = EditorFixture::start(FOREIGN_SECRET);
+
+        let credentials = next_credentials(&editor.current_config).await;
+
+        assert!(
+            matches!(credentials, Credentials::Anonymous),
+            "{credentials:?}"
+        );
+        // The only request is the proof challenge itself, and it carries no credential.
+        assert_eq!(editor.seen_authorizations(), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn an_editor_that_passes_its_proof_gets_the_token() {
+        // Control: the same setup with the right secret does yield a bearer credential, so the
+        // anonymous result above comes from the failed proof and not from the setup.
+        let editor = EditorFixture::start(SHARED_SECRET);
+
+        let credentials = next_credentials(&editor.current_config).await;
+
+        assert!(
+            matches!(credentials, Credentials::Bearer(_)),
+            "{credentials:?}"
+        );
+        assert_eq!(editor.seen_authorizations(), vec![None]);
     }
 }

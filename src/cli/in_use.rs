@@ -30,6 +30,9 @@ const VIRTUAL_ENVIRONMENT_SCRIPTS_DIRECTORY_NAME: &str = "Scripts";
 /// The interpreter file of a virtual environment.
 const VIRTUAL_ENVIRONMENT_PYTHON_FILE_NAME: &str = "python.exe";
 
+/// Why a process that the system refuses to open is unconfirmed.
+const UNOPENABLE_DETAIL: &str = "the system refuses to open it";
+
 /// The label used when the list of processes itself cannot be read.
 const PROCESS_LIST_LABEL: &str = "process list";
 
@@ -200,8 +203,14 @@ pub(crate) fn check_destination_in_use(
         .iter()
         .map(|pattern| (*pattern).to_owned())
         .collect();
-    let candidates = match processes.find_live_processes(&name_patterns) {
-        Ok(candidates) => candidates,
+    let listings = processes
+        .find_live_processes(&name_patterns)
+        .and_then(|candidates| {
+            let unopenable = processes.find_unopenable_processes(&name_patterns)?;
+            Ok((candidates, unopenable))
+        });
+    let (candidates, unopenable) = match listings {
+        Ok(listings) => listings,
         Err(platform_error) => {
             in_use_report.unreadable.push(ProcessNote::Unreadable {
                 process_id: 0,
@@ -211,6 +220,14 @@ pub(crate) fn check_destination_in_use(
             return in_use_report;
         }
     };
+
+    for refused in unopenable {
+        in_use_report.unreadable.push(ProcessNote::Unreadable {
+            process_id: refused.process_id,
+            executable_name: refused.executable_name,
+            detail: UNOPENABLE_DETAIL.to_owned(),
+        });
+    }
 
     let folder = FolderIdentity::new(destination);
     for candidate in candidates
@@ -321,12 +338,16 @@ fn comparable_text_of(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::UnopenableProcess;
     use std::collections::HashMap;
 
     /// A process list with canned answers.
     struct FakeProcesses {
         /// The processes `find_live_processes` returns.
         listed: Vec<ProcessIdentity>,
+
+        /// The processes `find_unopenable_processes` returns.
+        unopenable: Vec<UnopenableProcess>,
 
         /// Command lines by process id; a missing id reads as an error.
         command_lines: HashMap<u32, String>,
@@ -339,6 +360,7 @@ mod tests {
         fn listing(listed: Vec<ProcessIdentity>) -> Self {
             Self {
                 listed,
+                unopenable: Vec::new(),
                 command_lines: HashMap::new(),
                 does_listing_fail: false,
             }
@@ -377,6 +399,13 @@ mod tests {
                 return Err(PlatformError::Unsupported);
             }
             Ok(self.listed.clone())
+        }
+
+        fn find_unopenable_processes(
+            &self,
+            _name_patterns: &[String],
+        ) -> Result<Vec<UnopenableProcess>, PlatformError> {
+            Ok(self.unopenable.clone())
         }
 
         fn read_command_line(
@@ -490,6 +519,22 @@ mod tests {
         assert!(!in_use_report.is_clear());
         assert_eq!(in_use_report.unreadable.len(), 1);
         assert!(in_use_report.unreadable[0].to_string().contains("PID 30"));
+    }
+
+    #[test]
+    fn a_process_the_system_refuses_to_open_is_unconfirmed_not_free() {
+        let mut processes = FakeProcesses::listing(Vec::new());
+        processes.unopenable = vec![UnopenableProcess {
+            process_id: 31,
+            executable_name: "py.exe".to_owned(),
+        }];
+        let reader = image_at("C:\\none.exe");
+
+        let in_use_report =
+            check_destination_in_use(&processes, &reader, Path::new("C:\\Deploy"), 1);
+
+        assert!(!in_use_report.is_clear());
+        assert!(in_use_report.unreadable[0].to_string().contains("PID 31"));
     }
 
     #[test]

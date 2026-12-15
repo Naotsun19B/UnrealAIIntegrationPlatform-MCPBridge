@@ -6,9 +6,10 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::config::compat::CompatibilityError;
+use crate::config::compat::{bridge_version, CompatibilityError};
 use crate::http::client::{HttpError, RequestPhase, STATUS_UNAUTHORIZED};
 use crate::lifecycle::launch::{LaunchError, LaunchErrorKind, LaunchRefusalReason};
+use crate::log;
 use crate::platform::LaunchRefusalKind;
 use crate::tools::envelope::{
     bridge_failure_with, bridge_failure_with_result, INTERNAL_ERROR_CODE, RESULT_KEY,
@@ -68,6 +69,19 @@ const EDITOR_STATE_KEY: &str = "EditorState";
 /// Key of the next step the caller should take.
 const RECOMMENDED_ACTION_KEY: &str = "RecommendedAction";
 
+/// What to do when the editor's UAIP is older than this bridge supports.
+const UPGRADE_UAIP_ACTION: &str = "CHECK VERSIONS: upgrade the UAIP plugin and restart the \
+    editor; this bridge does not need a restart. For UAIP 1.x, use the Python MCP bridge \
+    instead, whose last release is v1.3.1.";
+
+/// What to do when this bridge is older than the editor's UAIP accepts.
+const UPDATE_BRIDGE_ACTION: &str = "CHECK VERSIONS: update this MCP bridge to a version that \
+    supports the installed UAIP, then reconnect the MCP server.";
+
+/// What to do when the compatibility manifest inside this executable is damaged.
+const REINSTALL_BRIDGE_ACTION: &str = "CHECK BRIDGE: reinstall the MCP bridge from the official \
+    release, then reconnect the MCP server.";
+
 /// The next step after a request that never reached the editor.
 const RETRY_NOT_STARTED_ACTION: &str = "RETRY: the request was not sent to the editor, so it can \
     be sent again once the editor is available.";
@@ -84,6 +98,11 @@ const RETRY_AFTER_RESTART_ACTION: &str = "RETRY: the editor was restarted and th
 /// The next step after the editor could not be brought back while a request was running.
 const CHECK_RESTART_ACTION: &str = "CHECK uaip_get_editor_status: the editor went away while the \
     request ran and was not brought back. Wait for the editor, then retry.";
+
+/// The next step after an editor this bridge does not restart ended while a request was running.
+const RETRY_AFTER_EDITOR_ENDED_ACTION: &str = "CHECK the project: the editor ended while the \
+    request ran, so the request may have been applied in part. Once an editor is running, check \
+    whether its effect is in place before sending it again.";
 
 /// Appended to every failure after which the command's outcome is not known.
 pub(crate) const UNCONFIRMED_OUTCOME_ADVISORY: &str = "This command may still be running in the \
@@ -125,6 +144,15 @@ pub(crate) fn is_execution_timeout_error(rpc_error: &Value) -> bool {
         .get("message")
         .and_then(Value::as_str)
         .is_some_and(|message| message.to_lowercase().contains("execution timeout"))
+}
+
+/// The text for a connection lost because the editor went away. It leaves out the guess that
+/// the editor is still up, which [`describe_lost_answer`] makes.
+fn describe_editor_gone(http_error: &HttpError) -> String {
+    format!(
+        "The connection to the editor was lost before the answer arrived, and the command may \
+            have been applied in part: {http_error}"
+    )
 }
 
 /// The text for a failure after which the command's outcome is unknown.
@@ -175,6 +203,7 @@ pub(crate) fn is_launch_refusal(launch_error: &LaunchError) -> bool {
             | LaunchErrorKind::PreviousLaunchStillRunning
             | LaunchErrorKind::RecordUnwritable
             | LaunchErrorKind::UnresponsiveEditor
+            | LaunchErrorKind::ReloadInProgress
             | LaunchErrorKind::RestartRateLimited
             | LaunchErrorKind::PortRefused
     )
@@ -193,6 +222,15 @@ pub(crate) fn launch_failure_text(launch_error: &LaunchError) -> String {
 /// A failure with only a code and a message.
 pub(crate) fn plain_failure(error_code: &str, message: &str) -> Value {
     bridge_failure_with(error_code, message, Map::new())
+}
+
+/// The failure of a request that arrived while a reload replaces the configuration.
+pub(crate) fn reload_in_progress_failure() -> Value {
+    plain_failure(
+        TOO_MANY_REQUESTS_CODE,
+        "uaip_reload_config is in progress; nothing was done. \
+         Send this request again once it has finished.",
+    )
 }
 
 /// What remains of a command's work after a wait ran out.
@@ -222,6 +260,10 @@ pub(crate) enum RestartAcrossRequest {
     /// attached editor), so no mark is added.
     NotApplicable,
 
+    /// An editor this bridge did not launch ended. The bridge does not restart it, so no mark
+    /// is added.
+    EditorEnded,
+
     /// The editor went away and was started again; the request was not sent again.
     Restarted,
 
@@ -249,6 +291,26 @@ pub(crate) fn timeout_failure(work_after_timeout: WorkAfterTimeout, message: &st
         }),
     );
     bridge_failure_with(TIMEOUT_CODE, message, extra)
+}
+
+/// What to do when the editor lifecycle of this bridge stopped working, which only a new bridge
+/// process recovers from.
+pub(crate) fn lifecycle_stopped_action() -> String {
+    format!(
+        "CHECK BRIDGE LOG: the editor lifecycle of this bridge stopped working. The cause is in \
+         {}. Reconnect the MCP server (or restart the AI tool) to start the bridge again.",
+        log::location()
+    )
+}
+
+/// The failure of a request that needs the editor lifecycle while it is not working.
+pub(crate) fn lifecycle_stopped_failure(message: &str) -> Value {
+    let mut extra = Map::new();
+    extra.insert(
+        RECOMMENDED_ACTION_KEY.to_owned(),
+        json!(lifecycle_stopped_action()),
+    );
+    bridge_failure_with(INTERNAL_ERROR_CODE, message, extra)
 }
 
 /// The editor cannot be reached and nothing was sent, so the request may be sent again.
@@ -296,7 +358,7 @@ pub(crate) fn transport_failure(http_error: &HttpError, restart: &RestartAcrossR
 
 /// The failure for a connection lost after the request was sent.
 fn lost_answer_failure(http_error: &HttpError, restart: &RestartAcrossRequest) -> Value {
-    let detail = describe_lost_answer(http_error);
+    let gone_detail = describe_editor_gone(http_error);
     let mut extra = Map::new();
     match restart {
         RestartAcrossRequest::NotApplicable => {
@@ -306,7 +368,22 @@ fn lost_answer_failure(http_error: &HttpError, restart: &RestartAcrossRequest) -
             );
             bridge_failure_with(
                 EXECUTION_FAILED_CODE,
-                &unconfirmed_outcome_text(&detail),
+                &unconfirmed_outcome_text(&describe_lost_answer(http_error)),
+                extra,
+            )
+        }
+        RestartAcrossRequest::EditorEnded => {
+            extra.insert(
+                RECOMMENDED_ACTION_KEY.to_owned(),
+                json!(RETRY_AFTER_EDITOR_ENDED_ACTION),
+            );
+            bridge_failure_with(
+                EXECUTION_FAILED_CODE,
+                &format!(
+                    "The editor ended while the request was running. This bridge did not launch \
+                    that editor, so it did not restart it, and the request was not sent again. \
+                    {gone_detail}"
+                ),
                 extra,
             )
         }
@@ -322,7 +399,7 @@ fn lost_answer_failure(http_error: &HttpError, restart: &RestartAcrossRequest) -
                 EXECUTION_FAILED_CODE,
                 &format!(
                     "The editor went away while the request was running and was restarted by \
-                    this bridge. The request was not sent again. {detail}"
+                    this bridge. The request was not sent again. {gone_detail}"
                 ),
                 extra,
             )
@@ -340,7 +417,7 @@ fn lost_answer_failure(http_error: &HttpError, restart: &RestartAcrossRequest) -
                 EXECUTION_FAILED_CODE,
                 &format!(
                     "The editor went away while the request was running and could not be \
-                    brought back. The request was not sent again. {detail}"
+                    brought back. The request was not sent again. {gone_detail}"
                 ),
                 extra,
             )
@@ -395,6 +472,7 @@ pub(crate) fn launch_error_failure(launch_error: &LaunchError) -> Value {
         LaunchErrorKind::GuestMode => bridge_failure_with(NOT_ALLOWED_CODE, &message, Map::new()),
         LaunchErrorKind::ProjectLockedByAnotherBridge
         | LaunchErrorKind::PreviousLaunchStillRunning
+        | LaunchErrorKind::ReloadInProgress
         | LaunchErrorKind::RestartRateLimited => {
             bridge_failure_with(TOO_MANY_REQUESTS_CODE, &message, Map::new())
         }
@@ -402,7 +480,7 @@ pub(crate) fn launch_error_failure(launch_error: &LaunchError) -> Value {
             bridge_failure_with(PORT_OCCUPIED_CODE, &message, Map::new())
         }
         LaunchErrorKind::StartupTimeout => timeout_failure(WorkAfterTimeout::NotStarted, &message),
-        LaunchErrorKind::Internal => bridge_failure_with(INTERNAL_ERROR_CODE, &message, Map::new()),
+        LaunchErrorKind::Internal => lifecycle_stopped_failure(&launch_error.message),
         _ => editor_unreachable_failure(&message),
     }
 }
@@ -420,12 +498,26 @@ pub(crate) fn version_failure(compatibility_error: &CompatibilityError) -> Value
         CompatibilityError::BridgeBelowMinimum { .. } => "BridgeVersionUnsupported",
         _ => "UaipVersionUnsupported",
     };
+    let recommended_action = match compatibility_error {
+        CompatibilityError::UaipMajorTooNew { .. }
+        | CompatibilityError::BridgeBelowMinimum { .. } => UPDATE_BRIDGE_ACTION,
+        CompatibilityError::ManifestBroken => REINSTALL_BRIDGE_ACTION,
+        CompatibilityError::UaipBelowMinimum { .. }
+        | CompatibilityError::EmptyVersion { .. }
+        | CompatibilityError::UnparseableVersion { .. } => UPGRADE_UAIP_ACTION,
+    };
     let mut result = Map::new();
     result.insert(DECLINE_REASON_KEY.to_owned(), json!(decline_reason));
-    bridge_failure_with_result(
+    let mut extra = Map::new();
+    extra.insert(RESULT_KEY.to_owned(), Value::Object(result));
+    extra.insert(RECOMMENDED_ACTION_KEY.to_owned(), json!(recommended_action));
+    bridge_failure_with(
         PRECONDITION_FAILED_CODE,
-        &format!("UAIP version incompatible: {compatibility_error}"),
-        result,
+        &format!(
+            "UAIP version incompatible with this MCP Bridge (version {}): {compatibility_error}",
+            bridge_version()
+        ),
+        extra,
     )
 }
 
@@ -627,7 +719,7 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("RETRY:"));
-        assert!(body.get("Result").is_none());
+        assert_eq!(body["Result"], json!({}));
     }
 
     #[test]
@@ -637,12 +729,16 @@ mod tests {
             &RestartAcrossRequest::NotApplicable,
         ));
         assert_eq!(plain["ErrorCode"], "ExecutionFailed");
-        assert!(plain.get("Result").is_none());
+        assert_eq!(plain["Result"], json!({}));
         let restarted = body_of(&transport_failure(
             &disconnected(),
             &RestartAcrossRequest::Restarted,
         ));
         assert_eq!(restarted["Result"]["EditorRestarted"], true);
+        assert!(!restarted["ErrorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("still"));
         let failed = body_of(&transport_failure(
             &disconnected(),
             &RestartAcrossRequest::NotRestarted {
@@ -651,6 +747,19 @@ mod tests {
         ));
         assert_eq!(failed["Result"]["EditorRestarted"], false);
         assert_eq!(failed["Result"]["EditorState"], "CRASHED");
+    }
+
+    #[test]
+    fn an_ended_editor_the_bridge_did_not_launch_is_named_without_a_mark() {
+        let ended = body_of(&transport_failure(
+            &disconnected(),
+            &RestartAcrossRequest::EditorEnded,
+        ));
+        let message = ended["ErrorMessage"].as_str().unwrap();
+        assert_eq!(ended["ErrorCode"], "ExecutionFailed");
+        assert_eq!(ended["Result"], json!({}));
+        assert!(message.starts_with("The editor ended while the request was running."));
+        assert!(!message.contains("still"), "{message}");
     }
 
     #[test]
@@ -717,5 +826,22 @@ mod tests {
         let body = body_of(&version_failure(&compatibility_error));
         assert_eq!(body["ErrorCode"], "PreconditionFailed");
         assert_eq!(body["Result"]["DeclineReason"], "BridgeVersionUnsupported");
+        assert_eq!(body["RecommendedAction"], UPDATE_BRIDGE_ACTION);
+    }
+
+    #[test]
+    fn an_old_editor_is_refused_with_both_versions_and_the_bridge_to_use_instead() {
+        let compatibility_error = CompatibilityError::UaipBelowMinimum {
+            actual: "1.2.0".to_owned(),
+            minimum: "2.0.0".to_owned(),
+        };
+        let body = body_of(&version_failure(&compatibility_error));
+        let message = body["ErrorMessage"].as_str().expect("a message");
+        assert!(message.contains("1.2.0"), "{message}");
+        assert!(message.contains(bridge_version()), "{message}");
+        assert_eq!(body["Result"]["DeclineReason"], "UaipVersionUnsupported");
+        assert!(body["RecommendedAction"]
+            .as_str()
+            .is_some_and(|action| action.contains("v1.3.1")));
     }
 }

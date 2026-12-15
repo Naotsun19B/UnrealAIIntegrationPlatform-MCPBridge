@@ -33,7 +33,11 @@ use crate::tools::envelope::{
     bridge_failure, bridge_failure_with, bridge_success, read_uaip_payload, CONTENT_KEY,
     ERROR_CODE_KEY, ERROR_MESSAGE_KEY, IS_ERROR_KEY, RESULT_KEY, SUCCESS_KEY,
 };
+use crate::tools::errors::{
+    lifecycle_stopped_failure, CONFIG_VALIDATION_ERROR_CODE, TOO_MANY_REQUESTS_CODE,
+};
 use crate::tools::execute::is_modal_dialog_refusal;
+use crate::tools::get_editor_status::redact_arguments;
 use crate::tools::{lock, Shared};
 
 /// Tool name.
@@ -50,9 +54,6 @@ const POLICY_VIOLATION_CODE: &str = "PolicyViolation";
 
 /// Error code of a request the current state of the editor or the bridge cannot serve.
 const PRECONDITION_FAILED_CODE: &str = "PreconditionFailed";
-
-/// Error code of a failure inside the bridge.
-const INTERNAL_ERROR_CODE: &str = "InternalError";
 
 /// Key of the reason a reload was declined while an editor launch is going on.
 const DECLINE_REASON_KEY: &str = "DeclineReason";
@@ -137,6 +138,10 @@ const LAUNCH_ATTENDED_SETTING: &str = "launch_attended";
 
 /// Text of the error that answers a request when the lifecycle is not running.
 const LIFECYCLE_STOPPED_TEXT: &str = "The editor lifecycle is not running.";
+
+/// Text of the refusal while another call is running and no editor launch is going on.
+const RELOAD_BUSY_TEXT: &str = "Configuration not reloaded; nothing was changed. \
+    Another command is still running. Retry once it has finished.";
 
 /// The command that asks the editor to exit.
 const SHUTDOWN_EDITOR_COMMAND: &str = "UAIP.Editor.Workspace.ShutdownEditor";
@@ -1048,7 +1053,7 @@ fn build_reload_response(
         (EDITOR_PATH_KEY): applied_config.editor_path,
         (UPROJECT_PATH_KEY): applied_config.uproject_path,
         (HTTP_PORT_KEY): applied_config.http_port,
-        (EDITOR_EXTRA_ARGUMENTS_KEY): applied_config.editor_extra_arguments,
+        (EDITOR_EXTRA_ARGUMENTS_KEY): redact_arguments(&applied_config.editor_extra_arguments),
         (EDITOR_RESTART_SCHEDULED_KEY): is_restart_scheduled,
     }))
 }
@@ -1171,6 +1176,25 @@ fn resolve_editor_path(override_path: &str, current_path: &str, file_path: &str)
     file_path.to_owned()
 }
 
+/// The configuration whose launch command and project path count as the ones in effect.
+///
+/// A bridge that could not load its configuration at startup runs on stand-in defaults, which
+/// nobody chose. Compared with those, every repaired configuration would be a change the
+/// startup settings do not allow, so the first configuration that loads (`loaded_config`, with
+/// the startup-only settings put back) is the base instead: the values a restart would read.
+/// The arguments of the request are still compared with it.
+fn select_comparison_base(
+    running_config: &Config,
+    loaded_config: &Config,
+    has_config_error: bool,
+) -> Config {
+    if has_config_error {
+        loaded_config.clone()
+    } else {
+        running_config.clone()
+    }
+}
+
 /// The refusal of a reload while an editor launch is going on. It carries its own
 /// `Result.DeclineReason` and is not recorded: it is a state of the editor, not a problem
 /// with the configuration.
@@ -1183,16 +1207,27 @@ fn decline_for_launch(decline_kind: ReloadDeclineKind) -> Value {
     bridge_failure_with(decline_kind.error_code(), decline_kind.message(), extra)
 }
 
+/// The refusal of a reload while another call is running. A launch or restart that call waits
+/// for is named; anything else is only busy. Not recorded, like [`decline_for_launch`].
+async fn decline_while_busy(shared_state: &Shared) -> Value {
+    match shared_state.lifecycle.check_reload().await {
+        None => lifecycle_stopped_failure(LIFECYCLE_STOPPED_TEXT),
+        Some(ReloadCheck::Declined(decline_kind)) => decline_for_launch(decline_kind),
+        Some(ReloadCheck::Allowed) => bridge_failure(TOO_MANY_REQUESTS_CODE, RELOAD_BUSY_TEXT),
+    }
+}
+
 /// A refusal that changed nothing: recorded, then answered with `code`.
 fn refuse_without_changes(code: &str, text: &str, refusal_source: RefusalSource) -> Value {
     record_refusal(text, refusal_source);
     bridge_failure(code, text)
 }
 
-/// A refusal answered as invalid input: recorded without the trailer, answered with it.
-fn reject_as_invalid(text: &str, refusal_source: RefusalSource) -> Value {
+/// A refusal of values that did not pass validation (`code` says whose values they are):
+/// recorded without the trailer, answered with it.
+fn reject_as_invalid(code: &str, text: &str, refusal_source: RefusalSource) -> Value {
     record_refusal(text, refusal_source);
-    bridge_failure(INVALID_PARAMS_CODE, &format!("{text} {UNCHANGED_TRAILER}"))
+    bridge_failure(code, &format!("{text} {UNCHANGED_TRAILER}"))
 }
 
 /// Whether a project switch may go on: the project lock is kept while a process this bridge
@@ -1211,7 +1246,7 @@ fn decline_apply_failure() -> Value {
         recorded.refusal = None;
         recorded.apply_failure = Some(LIFECYCLE_STOPPED_TEXT.to_owned());
     }
-    decline(INTERNAL_ERROR_CODE, LIFECYCLE_STOPPED_TEXT)
+    lifecycle_stopped_failure(LIFECYCLE_STOPPED_TEXT)
 }
 
 /// While alive, keeps the health poll from running: it takes a request's place, so an editor
@@ -1241,15 +1276,23 @@ pub(crate) async fn run(shared_state: &Arc<Shared>, arguments: &Value) -> Value 
         Ok(requested_overrides) => requested_overrides,
         Err((code, text)) => return decline(code, &text),
     };
-    let _gate = shared_state.reload_gate.write().await;
-    reload(shared_state, requested_overrides).await
+    let gate = shared_state.reload_gate.try_write().ok();
+    reload(shared_state, requested_overrides, gate.is_some()).await
 }
 
 /// Apply a reload: read the configuration again, judge it, and adopt it when every check
 /// passes.
-async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value {
+///
+/// Without exclusive access (`is_exclusive` is false) another call is still running: the
+/// configuration is judged all the same, so that its own refusals come first, and the reload
+/// is then declined instead of waiting for that call.
+async fn reload(
+    shared_state: &Shared,
+    requested_overrides: Overrides,
+    is_exclusive: bool,
+) -> Value {
     let pinned = &shared_state.startup.pinned;
-    let current = shared_state.configured_snapshot();
+    let running = shared_state.configured_snapshot();
 
     // Checked before the file is read: the running code judges the file, and an executable
     // that was replaced may judge it differently once it runs.
@@ -1265,7 +1308,11 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
         Ok(loaded) => loaded,
         Err(config_error) => {
             // The configuration in effect (or the fail-closed state) stays as it is.
-            return reject_as_invalid(&config_error.message, RefusalSource::ConfigFileContent);
+            return reject_as_invalid(
+                CONFIG_VALIDATION_ERROR_CODE,
+                &config_error.message,
+                RefusalSource::ConfigFileContent,
+            );
         }
     };
     let mut new_config = loaded.config;
@@ -1278,6 +1325,9 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
     if !changed_startup_knobs.is_empty() {
         notes.push(startup_knob_note(&changed_startup_knobs));
     }
+
+    let has_config_error = shared_state.current_config_error().is_some();
+    let current = select_comparison_base(&running, &new_config, has_config_error);
 
     // Assessed before the overrides, so the values the file itself holds are compared.
     let file_state = assess_config_file_state(&current, &new_config, &changed_startup_knobs);
@@ -1307,7 +1357,7 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
                 &file_state,
                 false,
             );
-            return reject_as_invalid(&message, state_source);
+            return reject_as_invalid(INVALID_PARAMS_CODE, &message, state_source);
         }
         new_config.uproject_path = override_uproject_path.to_owned();
     }
@@ -1326,7 +1376,7 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
                     &file_state,
                     false,
                 );
-                return reject_as_invalid(&message, state_source);
+                return reject_as_invalid(INVALID_PARAMS_CODE, &message, state_source);
             }
             if pinned.is_reload_uaip_ini_override_allowed
                 && requested_extra_arguments
@@ -1481,7 +1531,8 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
             &file_state,
             is_missing_set_same_as_file,
         );
-        return reject_as_invalid(&message, state_source);
+        // An empty argument counts as omitted, so a missing value is always the configuration's.
+        return reject_as_invalid(CONFIG_VALIDATION_ERROR_CODE, &message, state_source);
     }
     // The per-project files (token files, endpoint descriptor) are derived from the project
     // path and the role name each time they are read, so they follow the values adopted here.
@@ -1490,7 +1541,7 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
     // still run would keep the old project's lock and leave the new one's held by nobody.
     if new_config.uproject_path != current.uproject_path {
         let Some(lifecycle_status) = shared_state.lifecycle.status().await else {
-            return decline(INTERNAL_ERROR_CODE, LIFECYCLE_STOPPED_TEXT);
+            return lifecycle_stopped_failure(LIFECYCLE_STOPPED_TEXT);
         };
         if !can_change_project(&lifecycle_status) {
             let text = format!(
@@ -1505,21 +1556,31 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
         }
     }
 
-    let is_editor_restart_needed = current.editor_path != new_config.editor_path
-        || current.uproject_path != new_config.uproject_path
-        || current.configured_http_port != new_config.configured_http_port
-        || current.is_scenario_enabled != new_config.is_scenario_enabled
-        || current.is_launch_attended != new_config.is_launch_attended;
+    if !is_exclusive {
+        return decline_while_busy(shared_state).await;
+    }
+
+    let is_editor_restart_needed = running.editor_path != new_config.editor_path
+        || running.uproject_path != new_config.uproject_path
+        || running.configured_http_port != new_config.configured_http_port
+        || running.is_scenario_enabled != new_config.is_scenario_enabled
+        || running.is_launch_attended != new_config.is_launch_attended;
     // Not part of the restart decision: extra arguments are typically changed to prepare the
     // next launch, and stopping a running editor would discard the session open in it.
     let has_extra_arguments_changed =
-        current.editor_extra_arguments != new_config.editor_extra_arguments;
+        running.editor_extra_arguments != new_config.editor_extra_arguments;
     // Switching it stops nothing; kept so the answer can say what it means for the next call.
-    let has_attach_only_changed = current.is_attach_only != new_config.is_attach_only;
+    let has_attach_only_changed = running.is_attach_only != new_config.is_attach_only;
 
+    // Declared before anything is asked of the lifecycle, and dropped after the new
+    // configuration is handed over.
+    let _launch_hold = shared_state.lifecycle.release_launches_on_drop();
     let mut reload_assessment: Option<ConfigReloadAssessment> = None;
     let mut editor_reply: Option<Value> = None;
-    if is_editor_restart_needed {
+    // Without a usable configuration no call was forwarded and nothing was launched, so there is
+    // no editor to stop. The port of the stand-in defaults was chosen by nobody: whatever
+    // listens there says nothing about this reload.
+    if is_editor_restart_needed && !has_config_error {
         // Held until the reload is over, so the poll does not take the exit for a crash.
         let _suspension = PollSuspension::begin(&shared_state.lifecycle);
         let Some(preparation) = shared_state.lifecycle.prepare_config_reload().await else {
@@ -1531,7 +1592,7 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
             }
             ReloadPreparation::Assessed(assessed) => assessed,
             ReloadPreparation::NeedsEditorExit => {
-                let answer = request_editor_exit(shared_state, &current).await;
+                let answer = request_editor_exit(shared_state, &running).await;
                 editor_reply = answer.refusal_reply;
                 match shared_state
                     .lifecycle
@@ -1546,7 +1607,6 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
         if !assessed.should_proceed() {
             // The last refusal is not changed: the assessment is a state of the editor, not a
             // problem with the configuration.
-            shared_state.lifecycle.abandon_config_reload();
             return build_reload_refusal(assessed, editor_reply.as_ref());
         }
         reload_assessment = Some(assessed);
@@ -1557,6 +1617,9 @@ async fn reload(shared_state: &Shared, requested_overrides: Overrides) -> Value 
                 return decline_for_launch(decline_kind);
             }
             Some(ReloadCheck::Allowed) => {}
+        }
+        if is_editor_restart_needed {
+            reload_assessment = Some(ConfigReloadAssessment::NothingToStop);
         }
     }
 
@@ -1721,6 +1784,17 @@ mod tests {
         )
         .expect("defaults load")
         .config
+    }
+
+    #[test]
+    fn the_first_usable_configuration_is_its_own_comparison_base() {
+        let running_config = base_config();
+        let mut loaded_config = base_config();
+        loaded_config.editor_path = "C:\\UE\\Editor.exe".to_owned();
+        let recovered = select_comparison_base(&running_config, &loaded_config, true);
+        assert_eq!(recovered.editor_path, loaded_config.editor_path);
+        let usual = select_comparison_base(&running_config, &loaded_config, false);
+        assert_eq!(usual.editor_path, running_config.editor_path);
     }
 
     #[test]
@@ -2087,10 +2161,28 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_is_recorded_with_its_source() {
-        let answer = reject_as_invalid("Refused.", RefusalSource::ConfigFileContent);
+    fn the_answer_masks_the_secrets_in_the_applied_arguments() {
+        let secret = "reload-answer-secret-value";
+        register_secret(secret);
+        let mut applied_config = base_config();
+        applied_config.editor_extra_arguments = vec![format!("-Token={secret}")];
+        let answer = build_reload_response(&applied_config, build_outcome(None), &[]);
         let payload = read_uaip_payload(&json!({"result": answer})).expect("payload");
-        assert_eq!(payload["ErrorCode"], "InvalidParams");
+        assert_eq!(
+            payload["Result"]["EditorExtraArgs"],
+            json!(["-Token=<redacted>"])
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_recorded_with_its_source() {
+        let answer = reject_as_invalid(
+            CONFIG_VALIDATION_ERROR_CODE,
+            "Refused.",
+            RefusalSource::ConfigFileContent,
+        );
+        let payload = read_uaip_payload(&json!({"result": answer})).expect("payload");
+        assert_eq!(payload["ErrorCode"], "ConfigValidationError");
         assert_eq!(
             payload["ErrorMessage"],
             format!("Refused. {UNCHANGED_TRAILER}")

@@ -52,7 +52,7 @@ _PATTERNS: Final[dict[str, re.Pattern[str]]] = {
     "windows_user_home_path": re.compile(r"\b[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}[^/\\\s\"'<>]+"),
     "unix_user_home_path": re.compile(r"(?:^|[\s\"'=(])/(?:home|Users)/[A-Za-z0-9_.-]+/"),
     "drive_absolute_path": re.compile(r"(?:^|[\s\"'=(])[A-Za-z]:[/\\]{1,2}(?:[A-Za-z0-9_. -]+[/\\])"),
-    "email_address": re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+[.][A-Za-z0-9.-]+"),
+    "email_address": re.compile(r"[A-Za-z0-9_.+-]+@(?:[A-Za-z0-9-]+[.])+[A-Za-z]{2,}"),
     "auth_token_value": _AUTH_TOKEN_PATTERN,
 }
 
@@ -62,6 +62,21 @@ _ALLOWED_EMAIL_SUFFIXES: Final = ("@users.noreply.github.com", "@example.com", "
 # Path prefixes where a generic drive-letter path is test data (argument-parsing
 # vectors and fixtures), not a leak. Only the drive-path pattern is relaxed.
 _DRIVE_PATH_FIXTURE_PREFIXES: Final = ("contracts/", "conformance/", "test-support/")
+
+# Invented locations used by the unit tests, doc comments, and config.json.example,
+# written as the drive and the first directory. Anything that is not listed here is
+# reported, so a real path of a developer machine cannot hide among the examples.
+# Add an entry only for a location that exists on nobody's machine in particular.
+_FICTIONAL_DRIVE_ROOTS: Final = frozenset({
+    "c:/a", "c:/a b", "c:/deploy", "c:/else", "c:/first", "c:/game", "c:/my logs", "c:/other",
+    "c:/p", "c:/path", "c:/program files", "c:/project", "c:/projects", "c:/python", "c:/ue",
+    "c:/ue2", "c:/work",
+    "d:/a", "d:/a -x", "d:/a b", "d:/mine", "d:/my commandlet", "d:/my projects", "d:/p",
+    "d:/proj", "d:/q",
+})
+
+# Characters that may precede a drive letter inside a match, and the separators after it.
+_DRIVE_PATH_TRIM_CHARS: Final = " \t\"'=(/"
 
 
 class Finding(NamedTuple):
@@ -86,10 +101,19 @@ def _redact(line: str) -> str:
     return redacted_line[:_MAX_EXCERPT_CHARS]
 
 
+def _to_drive_root(matched_text: str) -> str:
+    """Return a matched drive path as a lower-case 'c:/first directory' key."""
+    with_single_separators = re.sub(r"[/\\]+", "/", matched_text)
+    return with_single_separators.strip(_DRIVE_PATH_TRIM_CHARS).lower()
+
+
 def _is_allowed(path: str, pattern_name: str, matched_text: str) -> bool:
     """Return whether a match is a public-by-design value or fixture data."""
     if pattern_name == "drive_absolute_path":
-        return path.startswith(_DRIVE_PATH_FIXTURE_PREFIXES)
+        return (
+            path.startswith(_DRIVE_PATH_FIXTURE_PREFIXES)
+            or _to_drive_root(matched_text) in _FICTIONAL_DRIVE_ROOTS
+        )
     if pattern_name == "email_address":
         return matched_text.lower().endswith(_ALLOWED_EMAIL_SUFFIXES)
     return False

@@ -6,8 +6,10 @@
 //! forgets its answer when a different editor may be behind the port: when the launch
 //! generation advances or the attached peer is replaced.
 
+use crate::config::compat::CompatibilityError;
+
 /// What the cache knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VersionVerdict {
     /// The check has not run for the editor behind the port.
     Unchecked,
@@ -15,8 +17,9 @@ pub(crate) enum VersionVerdict {
     /// The editor is compatible.
     Passed,
 
-    /// The editor is incompatible; it stays so until a different editor is behind the port.
-    Failed,
+    /// The editor is incompatible, for this reason; it stays so until a different editor is
+    /// behind the port.
+    Failed(CompatibilityError),
 }
 
 /// The version check cache.
@@ -43,16 +46,19 @@ impl VersionCache {
         if launch_generation != self.generation {
             self.reset(launch_generation);
         }
-        self.verdict
+        self.verdict.clone()
     }
 
     /// Record the outcome of a check made for `launch_generation`.
-    pub(crate) fn record(&mut self, launch_generation: u64, is_passed: bool) {
+    pub(crate) fn record(
+        &mut self,
+        launch_generation: u64,
+        outcome: Result<(), CompatibilityError>,
+    ) {
         self.generation = launch_generation;
-        self.verdict = if is_passed {
-            VersionVerdict::Passed
-        } else {
-            VersionVerdict::Failed
+        self.verdict = match outcome {
+            Ok(()) => VersionVerdict::Passed,
+            Err(compatibility_error) => VersionVerdict::Failed(compatibility_error),
         };
     }
 
@@ -73,6 +79,14 @@ impl Default for VersionCache {
 mod tests {
     use super::*;
 
+    /// A reason to refuse the editor.
+    fn sample_refusal() -> CompatibilityError {
+        CompatibilityError::BridgeBelowMinimum {
+            actual: "2.0.0".to_owned(),
+            minimum: "2.1.0".to_owned(),
+        }
+    }
+
     #[test]
     fn a_new_cache_is_unchecked() {
         assert_eq!(VersionCache::new().verdict(0), VersionVerdict::Unchecked);
@@ -81,23 +95,26 @@ mod tests {
     #[test]
     fn a_recorded_outcome_is_kept_for_the_same_generation() {
         let mut version_cache = VersionCache::new();
-        version_cache.record(1, true);
+        version_cache.record(1, Ok(()));
         assert_eq!(version_cache.verdict(1), VersionVerdict::Passed);
-        version_cache.record(1, false);
-        assert_eq!(version_cache.verdict(1), VersionVerdict::Failed);
+        version_cache.record(1, Err(sample_refusal()));
+        assert_eq!(
+            version_cache.verdict(1),
+            VersionVerdict::Failed(sample_refusal())
+        );
     }
 
     #[test]
     fn a_new_launch_generation_forgets_the_outcome() {
         let mut version_cache = VersionCache::new();
-        version_cache.record(1, false);
+        version_cache.record(1, Err(sample_refusal()));
         assert_eq!(version_cache.verdict(2), VersionVerdict::Unchecked);
     }
 
     #[test]
     fn a_replaced_peer_forgets_the_outcome() {
         let mut version_cache = VersionCache::new();
-        version_cache.record(3, true);
+        version_cache.record(3, Ok(()));
         version_cache.reset(3);
         assert_eq!(version_cache.verdict(3), VersionVerdict::Unchecked);
     }

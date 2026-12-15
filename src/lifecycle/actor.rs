@@ -27,8 +27,8 @@ use crate::log::untrusted::describe_untrusted_text;
 use crate::platform::{
     current_filetime, describe_utc_time, CurrentFileLock as PlatformFileLock,
     CurrentLauncher as PlatformLauncher, CurrentPortOwner as PlatformPortOwner,
-    CurrentProcesses as PlatformProcesses, DescendantQuery, FileLock, LaunchedProcess,
-    PortOwnerBackend, ProcessIdentity, ProcessLauncher, ProcessQuery,
+    CurrentProcesses as PlatformProcesses, DescendantQuery, FileLock, LaunchScriptHold,
+    LaunchedProcess, PortOwnerBackend, ProcessIdentity, ProcessLauncher, ProcessQuery,
 };
 
 use super::crash_diagnostics::{delete_crash_marker, diagnostics_log_message, has_crash_marker};
@@ -36,11 +36,12 @@ use super::crash_dialog::{editor_descendant_names, CrashDialogSweeper, SweepTarg
 use super::guest_port::read_endpoint_descriptor_port;
 use super::identity::{
     classify_own_listener, find_sole_listener, judge, outcome_from_reported_path,
-    ConfiguredProjectPath, Decision, IdentityOutcome, JudgeFacts, OwnListenerVerdict,
-    HEALTH_CHECK_PROJECT_FILE_PATH_KEY, LOST_PORT_DETAIL,
+    ConfiguredProjectPath, Decision, IdentityOutcome, JudgeFacts, ListenerFinding,
+    OwnListenerVerdict, HEALTH_CHECK_PROJECT_FILE_PATH_KEY, LOST_PORT_DETAIL,
 };
 use super::launch::{
-    build_launch_request, start_editor, LaunchError, LaunchErrorKind, LaunchRefusalReason,
+    build_launch_request, hold_configured_launch_script, LaunchError, LaunchErrorKind,
+    LaunchRefusalReason,
 };
 use super::lock_record::{lock_path, parse_lock_record, Acquired, LockHolder, BRIDGE_PID_KEY};
 use super::monitor::{
@@ -388,6 +389,20 @@ pub(crate) struct LifecycleHandle {
     guest_port: Arc<AtomicU16>,
 }
 
+/// While alive, the lifecycle may be holding launches back for a reload. Dropping it lets them
+/// go on, so a call cancelled between the assessment and the new configuration leaves nothing
+/// held. After an applied reload the message changes nothing.
+pub(crate) struct LaunchHold<'a> {
+    /// The lifecycle whose launches may be held back.
+    lifecycle: &'a LifecycleHandle,
+}
+
+impl Drop for LaunchHold<'_> {
+    fn drop(&mut self) {
+        self.lifecycle.abandon_config_reload();
+    }
+}
+
 impl LifecycleHandle {
     /// The error a caller gets when the actor is gone, faulted or dropped its reply.
     fn internal_error() -> LaunchError {
@@ -468,6 +483,11 @@ impl LifecycleHandle {
     /// The new configuration is in place; launching is allowed again, with the new values.
     pub(crate) fn reload_applied(&self, reloaded_config: Config) {
         self.notify(Command::ReloadApplied(Box::new(reloaded_config)));
+    }
+
+    /// A guard that lets launches go on however the reload ends, a cancelled call included.
+    pub(crate) fn release_launches_on_drop(&self) -> LaunchHold<'_> {
+        LaunchHold { lifecycle: self }
     }
 
     /// The reload did not happen after a proceeding assessment; launching is allowed again.
@@ -590,6 +610,10 @@ pub(crate) struct LifecycleActor<
     /// Starts the editor process.
     launcher: L,
 
+    /// The hold on the configured launch script, taken when its path was configured. It stays
+    /// open so that nothing can change what a later launch runs.
+    script_hold: Option<L::ScriptHold>,
+
     /// The project lock, while this bridge holds it.
     lock: Option<LockHolder<F>>,
 
@@ -664,6 +688,19 @@ impl LifecycleActor {
     pub(crate) fn new(initial_config: Config) -> (Self, LifecycleHandle) {
         Self::with_platform(initial_config, PlatformProcesses, PlatformLauncher)
     }
+
+    /// Put the actor into the state of an attached editor that stopped answering, and keep its
+    /// poll from running, so that a test of the tools sees only the requests it sends itself.
+    #[cfg(test)]
+    pub(crate) fn hold_as_unresponsive_attached_editor(&mut self) {
+        self.machine
+            .apply_decided(StateEvent::PeerVerified)
+            .expect("a verified peer is accepted from the start");
+        self.machine
+            .apply_decided(StateEvent::PingSilent)
+            .expect("a silent ping is accepted from a running editor");
+        self.next_poll_at = Instant::now() + Duration::from_secs(3600);
+    }
 }
 
 impl<Q, L, F> LifecycleActor<Q, L, F>
@@ -689,6 +726,7 @@ where
             sender: command_sender.clone(),
             guest_port: Arc::clone(&guest_port),
         };
+        let script_hold = hold_configured_launch_script(&launcher, &initial_config.editor_path);
         let lifecycle_actor = Self {
             config: initial_config,
             machine: StateMachine::new(),
@@ -697,6 +735,7 @@ where
             sender: command_sender,
             processes,
             launcher,
+            script_hold,
             lock: None,
             owned: None,
             sweeper: CrashDialogSweeper::new(),
@@ -1008,42 +1047,33 @@ where
             self.successor_waiters.push(ensure_reply);
             return;
         }
-        match self.machine.state() {
-            EditorState::Starting | EditorState::Restarting => {
-                if self.machine.has_launch_wait_expired() {
-                    self.dismiss_crash_dialogs("waiting again for the editor this bridge launched");
-                    self.spawn_launch_wait();
-                }
-                self.waiting.push(ensure_reply);
-                return;
+        if matches!(
+            self.machine.state(),
+            EditorState::Starting | EditorState::Restarting
+        ) {
+            if self.machine.has_launch_wait_expired() {
+                self.dismiss_crash_dialogs("waiting again for the editor this bridge launched");
+                self.spawn_launch_wait();
             }
-            EditorState::Unresponsive if self.note.is_expected(Instant::now()) => {
-                // The editor was asked to replace itself: its silence is the restart, and the
-                // checks below wait for the successor.
-            }
-            EditorState::Unresponsive => {
-                // Never launch or terminate while the editor is merely not answering.
-                answer(
-                    ensure_reply,
-                    Err(LaunchError::new(
-                        LaunchErrorKind::UnresponsiveEditor,
-                        "The editor is not responding. Wait for it to recover or close it.",
-                    )),
-                );
-                return;
-            }
-            _ => {}
+            self.waiting.push(ensure_reply);
+            return;
         }
 
+        // An editor recorded as not answering is looked at like any other: the port decides.
+        // A port that is down is handled by the launch path below (which never launches over
+        // a process this bridge still has), and a port that is held is checked for identity
+        // and forwarded to only when the conditions in `describe_passthrough_refusal` hold.
+        // The editor is never terminated here.
         self.resolve_guest_port().await;
         let observed = self.probe.observe().await;
         if observed.is_port_listening {
-            let result = self.verify_peer().await;
-            let ensure_outcome = match result {
-                PeerCheck::Keep if !observed.is_ping_ok => {
-                    self.settle_kept_peer(SILENT_PING_PHRASE)
-                }
-                other => self.settle_peer(other),
+            let ensure_outcome = if observed.is_ping_ok {
+                let result = self.verify_peer().await;
+                self.settle_peer(result)
+            } else {
+                // A port that listens but does not answer the ping is not asked anything: the
+                // handshake would only wait for its own time-out. The process table decides.
+                self.settle_silent_port().await
             };
             answer(ensure_reply, ensure_outcome);
             return;
@@ -1065,7 +1095,7 @@ where
             answer(
                 ensure_reply,
                 Err(LaunchError::new(
-                    LaunchErrorKind::Internal,
+                    LaunchErrorKind::ReloadInProgress,
                     "A configuration reload is in progress; no editor is launched until it ends.",
                 )),
             );
@@ -1281,12 +1311,15 @@ where
                          configuration).",
                     );
                 }
-                let is_handle_stale = self.is_owned_handle_stale();
+                // A launch that failed leaves the ownership without a handle, so the process is
+                // looked at and not only a handle that went stale.
+                let has_lost_process =
+                    self.machine.ownership() == Ownership::Owned && !self.is_owned_alive();
                 self.apply_if_allowed(StateEvent::PeerVerified);
                 self.last_healthy_at = Some(Instant::now());
                 self.verified_peer_generation = self.peers.generation();
                 self.verified_listener_pid = listener_pid;
-                if is_handle_stale {
+                if has_lost_process {
                     self.readopt_peer();
                 }
                 Ok(self.outcome(false))
@@ -1305,6 +1338,63 @@ where
                 ))
             }
         }
+    }
+
+    /// Decide what a port that listens but does not answer the ping means for a request.
+    /// Nothing is sent to it and no handshake is tried: whether the request may go on is read
+    /// from the process table and from what this bridge already knows about the editor.
+    /// A port with no editor behind it that this bridge knows is refused; the editor this
+    /// bridge launched is looked at first; then the conditions for passing a request through
+    /// to an unproven peer decide; and the editor is recorded as not answering only when it
+    /// has been silent for the unresponsive time-out.
+    async fn settle_silent_port(&mut self) -> Result<EnsureOutcome, LaunchError> {
+        if self.machine.ownership() == Ownership::None {
+            return self.refuse_port(PortOccupiedReason::Unconfirmed, None, None);
+        }
+
+        let peer_context = self.peer_context(false);
+        if let Some(expected_pid) = peer_context.expected_pid {
+            let finding = classify_own_listener_with_recheck(
+                &PlatformPortOwner,
+                &PlatformProcesses,
+                self.config.http_port,
+                expected_pid,
+            )
+            .await;
+            match finding.verdict {
+                OwnListenerVerdict::NotOurs => {
+                    return self.settle_peer(PeerCheck::LostPort {
+                        listener_pid: finding.sole_listener,
+                    });
+                }
+                OwnListenerVerdict::Unknown if !self.config.is_unverified_port_owner_allowed => {
+                    return self.refuse_port(PortOccupiedReason::Unconfirmed, None, None);
+                }
+                _ => {}
+            }
+        }
+
+        self.settle_kept_peer(SILENT_PING_PHRASE)?;
+
+        let now = Instant::now();
+        let reference = health_reference_time(
+            self.last_healthy_at,
+            self.in_flight.suppression_expired_at(),
+        );
+        let threshold = Duration::from_secs(self.config.unresponsive_timeout_seconds);
+        let is_silent_within_grace = is_within_unresponsive_grace(now, reference, threshold);
+        if !is_silent_within_grace && self.machine.state() == EditorState::Running {
+            log::warning(
+                LOGGER,
+                &format!(
+                    "The editor on port {} has not answered for the unresponsive time-out - \
+                     state: UNRESPONSIVE. Not launching another editor: the port is still held.",
+                    self.config.http_port
+                ),
+            );
+            self.apply_if_allowed(StateEvent::PingSilent);
+        }
+        Ok(self.outcome(false))
     }
 
     /// A peer that could not be proven right now: the editor this bridge already uses is kept,
@@ -1577,7 +1667,11 @@ where
             self.apply_if_allowed(state_event);
         }
         delete_crash_marker(&self.project_dir());
-        match start_editor(&self.launcher, &launch_request) {
+        match self
+            .launcher
+            .launch_editor(&launch_request, self.script_hold.as_ref())
+            .map_err(LaunchError::from)
+        {
             Ok(launched_process) => {
                 let process_identity = launched_process.identity().clone();
                 let launched = SurvivorRecord {
@@ -1856,6 +1950,9 @@ where
         }
         self.discard_owned();
         self.release_lock_if_held();
+        if let Some(mut script_hold) = self.script_hold.take() {
+            script_hold.close();
+        }
     }
 
     /// Give the project lock back when it is held.
@@ -2216,8 +2313,14 @@ where
         );
         if self.config.editor_path != new_config.editor_path {
             // A different editor_path is a different launch script; the refusal recorded for
-            // the previous one no longer applies.
+            // the previous one no longer applies. The new script is held before the old one
+            // is let go.
             self.launch_refusal = None;
+            let new_hold = hold_configured_launch_script(&self.launcher, &new_config.editor_path);
+            let old_hold = std::mem::replace(&mut self.script_hold, new_hold);
+            if let Some(mut old_hold) = old_hold {
+                old_hold.close();
+            }
         }
         self.config = new_config;
         self.is_config_apply_pending = false;
@@ -2758,12 +2861,8 @@ async fn verify_peer_with(bridge_config: &Config, peer_context: PeerContext) -> 
     let mut is_own_listener = false;
     let mut first_listener = None;
     if let Some(expected_pid) = peer_context.expected_pid {
-        let mut finding = classify_own_listener(&owner, &processes, port, expected_pid);
-        if finding.verdict == OwnListenerVerdict::NotOurs {
-            // A moving process tree can look foreign for an instant; look once more.
-            tokio::time::sleep(LISTENER_RECHECK_DELAY).await;
-            finding = classify_own_listener(&owner, &processes, port, expected_pid);
-        }
+        let finding =
+            classify_own_listener_with_recheck(&owner, &processes, port, expected_pid).await;
         match finding.verdict {
             OwnListenerVerdict::NotOurs => {
                 return PeerCheck::LostPort {
@@ -2840,6 +2939,23 @@ async fn verify_peer_with(bridge_config: &Config, peer_context: PeerContext) -> 
     }
 }
 
+/// Attribute the listener on the port to the bridge's own process. A listener that looks
+/// foreign is looked at once more, because a moving process tree can look foreign for an
+/// instant.
+async fn classify_own_listener_with_recheck<O: PortOwnerBackend, Q: ProcessQuery>(
+    owner: &O,
+    processes: &Q,
+    port: u16,
+    expected_process_id: u32,
+) -> ListenerFinding {
+    let finding = classify_own_listener(owner, processes, port, expected_process_id);
+    if finding.verdict != OwnListenerVerdict::NotOurs {
+        return finding;
+    }
+    tokio::time::sleep(LISTENER_RECHECK_DELAY).await;
+    classify_own_listener(owner, processes, port, expected_process_id)
+}
+
 /// Ask the peer which project it has open and compare that with the configured one.
 async fn health_check_outcome(bridge_config: &Config, timeout: Duration) -> IdentityOutcome {
     let http_client = HttpClient::new(bridge_config.http_port, HEALTH_CHECK_CLIENT_NAME);
@@ -2870,9 +2986,7 @@ mod tests {
     use std::rc::Rc;
 
     use crate::config::load::load_config;
-    use crate::platform::{
-        EditorLaunchRequest, LaunchRefusal, LaunchRefusalKind, LaunchScriptHold, PlatformError,
-    };
+    use crate::platform::{EditorLaunchRequest, LaunchRefusal, LaunchRefusalKind, PlatformError};
 
     // ----- fakes ----------------------------------------------------------------------
 
@@ -2906,6 +3020,12 @@ mod tests {
 
         /// The process id the next launch receives.
         next_pid: u32,
+
+        /// Whether the editor path counts as a launch script.
+        is_launch_script: bool,
+
+        /// The scripts the bridge holds open, by file name.
+        held_scripts: Vec<String>,
     }
 
     /// The fake operating system shared between the fakes of one test.
@@ -3020,11 +3140,20 @@ mod tests {
         }
     }
 
-    /// A launch script hold that does nothing.
-    struct FakeHold;
+    /// A hold on a launch script, listed in the shared world until it is closed.
+    struct FakeHold {
+        /// The file name of the held script.
+        name: String,
+
+        /// The fake world the hold is listed in.
+        world: Shared,
+    }
 
     impl LaunchScriptHold for FakeHold {
-        fn close(&mut self) {}
+        fn close(&mut self) {
+            let mut world = self.world.borrow_mut();
+            world.held_scripts.retain(|held| held != &self.name);
+        }
     }
 
     /// A launcher that starts fake processes in the shared world.
@@ -3035,22 +3164,34 @@ mod tests {
         type ScriptHold = FakeHold;
 
         fn should_hold_launch_script(&self, _configured: &str, _resolved: &Path) -> bool {
-            false
+            self.0.borrow().is_launch_script
         }
 
-        fn hold_launch_script(&self, _editor_path: &Path) -> Result<FakeHold, LaunchRefusal> {
-            Err(LaunchRefusal {
-                kind: LaunchRefusalKind::ScriptUnheld,
-                message: "not used".to_owned(),
+        fn hold_launch_script(&self, editor_path: &Path) -> Result<FakeHold, LaunchRefusal> {
+            let name = editor_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            self.0.borrow_mut().held_scripts.push(name.clone());
+            Ok(FakeHold {
+                name,
+                world: Rc::clone(&self.0),
             })
         }
 
         fn launch_editor(
             &self,
             _request: &EditorLaunchRequest,
-            _script_hold: Option<&FakeHold>,
+            script_hold: Option<&FakeHold>,
         ) -> Result<FakeProcess, LaunchRefusal> {
             let mut world = self.0.borrow_mut();
+            if world.is_launch_script && script_hold.is_none() {
+                return Err(LaunchRefusal {
+                    kind: LaunchRefusalKind::ScriptUnheld,
+                    message: "the script is not held".to_owned(),
+                });
+            }
             let pid = world.next_pid;
             world.next_pid += 1;
             world.alive.insert(pid);
@@ -3921,6 +4062,22 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_peer_after_a_failed_launch_is_attached() {
+        let world = new_world();
+        let temp_project = TempProject::new("readopt_failed_launch");
+        let mut test_actor = running_actor(&world, &temp_project);
+        test_actor.owned = None;
+
+        let ensure_outcome = test_actor
+            .settle_peer(PeerCheck::Verified {
+                is_unverified: false,
+                listener_pid: Some(77),
+            })
+            .unwrap();
+        assert_eq!(ensure_outcome.ownership, Ownership::Attached);
+    }
+
+    #[test]
     fn readopting_a_peer_forgets_the_self_restart_note() {
         let world = new_world();
         let temp_project = TempProject::new("readopt_cancels_note");
@@ -4097,6 +4254,322 @@ mod tests {
             .apply_decided(StateEvent::PingSilent)
             .unwrap();
         assert!(test_actor.should_check_peer_identity());
+    }
+
+    // ----- requests to an editor recorded as not answering ----------------------------
+
+    /// An editor the bridge attached to that stopped answering: no process of its own.
+    fn unresponsive_attached_actor(world: &Shared, temp_project: &TempProject) -> TestActor {
+        let mut test_actor = new_actor(world, temp_project);
+        test_actor
+            .machine
+            .apply_decided(StateEvent::PeerVerified)
+            .unwrap();
+        test_actor
+            .machine
+            .apply_decided(StateEvent::PingSilent)
+            .unwrap();
+        // A peer that never answers is given up on quickly.
+        test_actor.config.handshake_timeout_seconds = 1;
+        assert_eq!(test_actor.machine.state(), EditorState::Unresponsive);
+        test_actor
+    }
+
+    /// Runs one ensure and returns what it answered, or `None` while the caller still waits.
+    fn ensure_answer(test_actor: &mut TestActor) -> Option<Result<EnsureOutcome, LaunchError>> {
+        let (reply, mut receive) = oneshot::channel();
+        runtime().block_on(test_actor.ensure(reply));
+        receive.try_recv().ok()
+    }
+
+    /// A port number nothing listens on.
+    fn free_port() -> u16 {
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp_listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn a_request_is_forwarded_to_a_confirmed_editor_that_is_not_answering() {
+        let world = new_world();
+        let temp_project = TempProject::new("ensure_unresponsive_forwarded");
+        let mut test_actor = unresponsive_attached_actor(&world, &temp_project);
+        // The listener accepts connections through its backlog and never answers.
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        point_probe_at(&mut test_actor, tcp_listener.local_addr().unwrap().port());
+        test_actor.verified_listener_pid = Some(5);
+        test_actor.listener_lookup = Box::new(|_| ListenerSnapshot {
+            is_lookup_successful: true,
+            sole_listener: Some(5),
+        });
+
+        let ensure_outcome = ensure_answer(&mut test_actor).unwrap().unwrap();
+
+        assert_eq!(ensure_outcome.state, EditorState::Unresponsive);
+        assert!(!ensure_outcome.has_launched);
+        assert!(test_actor.owned.is_none());
+        assert!(world.borrow().kills.is_empty());
+    }
+
+    #[test]
+    fn a_request_is_refused_when_the_silent_listener_is_not_the_confirmed_one() {
+        let world = new_world();
+        let temp_project = TempProject::new("ensure_unresponsive_other_listener");
+        let mut test_actor = unresponsive_attached_actor(&world, &temp_project);
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        point_probe_at(&mut test_actor, tcp_listener.local_addr().unwrap().port());
+        test_actor.verified_listener_pid = Some(5);
+        test_actor.listener_lookup = Box::new(|_| ListenerSnapshot {
+            is_lookup_successful: true,
+            sole_listener: Some(6),
+        });
+
+        let launch_error = ensure_answer(&mut test_actor).unwrap().unwrap_err();
+
+        assert_eq!(launch_error.kind, LaunchErrorKind::PortRefused);
+        assert_eq!(test_actor.machine.state(), EditorState::PortOccupied);
+        assert!(world.borrow().kills.is_empty());
+    }
+
+    #[test]
+    fn the_next_request_launches_an_editor_after_the_port_of_an_unresponsive_one_went_down() {
+        let world = new_world();
+        let temp_project = TempProject::new("ensure_unresponsive_port_down");
+        let mut test_actor = unresponsive_attached_actor(&world, &temp_project);
+        point_probe_at(&mut test_actor, free_port());
+
+        // The caller is left waiting for the editor that was launched.
+        assert!(ensure_answer(&mut test_actor).is_none());
+
+        assert_eq!(test_actor.machine.state(), EditorState::Starting);
+        assert!(test_actor.owned.is_some());
+        assert_eq!(test_actor.waiting.len(), 1);
+    }
+
+    #[test]
+    fn no_editor_is_launched_while_the_process_of_an_unresponsive_editor_runs() {
+        let world = new_world();
+        let temp_project = TempProject::new("ensure_unresponsive_own_process");
+        let mut test_actor = running_actor(&world, &temp_project);
+        test_actor
+            .machine
+            .apply_decided(StateEvent::PingSilent)
+            .unwrap();
+        let pid = owned_pid(&test_actor);
+        point_probe_at(&mut test_actor, free_port());
+
+        let launch_error = ensure_answer(&mut test_actor).unwrap().unwrap_err();
+
+        assert_eq!(
+            launch_error.kind,
+            LaunchErrorKind::PreviousLaunchStillRunning
+        );
+        assert!(world.borrow().kills.is_empty());
+        assert!(survivor_entries(&test_actor)
+            .iter()
+            .any(|(_, survivor_pid)| *survivor_pid == pid));
+    }
+
+    // ----- a port that listens and does not answer the ping ---------------------------
+
+    /// A listener that accepts connections, records the first bytes of every request and
+    /// never answers.
+    struct SilentPeer {
+        /// Port the peer listens on.
+        port: u16,
+
+        /// The first bytes of every request that arrived, as text.
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+
+        /// Set to end the accepting thread.
+        is_stopped: Arc<std::sync::atomic::AtomicBool>,
+
+        /// The accepting thread.
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SilentPeer {
+        /// Start listening on a free loopback port.
+        fn start() -> Self {
+            let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tcp_listener.set_nonblocking(true).unwrap();
+            let port = tcp_listener.local_addr().unwrap().port();
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let is_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_requests = Arc::clone(&requests);
+            let thread_is_stopped = Arc::clone(&is_stopped);
+            let thread = std::thread::spawn(move || {
+                // Streams are kept open so that the peer looks busy and not closed.
+                let mut held_streams = Vec::new();
+                while !thread_is_stopped.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = tcp_listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(100)))
+                        .unwrap();
+                    let mut buffer = [0_u8; 4096];
+                    if let Ok(length) = std::io::Read::read(&mut stream, &mut buffer) {
+                        if length > 0 {
+                            thread_requests
+                                .lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&buffer[..length]).into_owned());
+                        }
+                    }
+                    held_streams.push(stream);
+                }
+            });
+            Self {
+                port,
+                requests,
+                is_stopped,
+                thread: Some(thread),
+            }
+        }
+
+        /// Whether any request asked the peer for its identity or sent it a command.
+        fn was_asked_anything_but_the_ping(&self) -> bool {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.contains("instance-proof") || request.contains("tools/call"))
+        }
+    }
+
+    impl Drop for SilentPeer {
+        /// End the accepting thread.
+        fn drop(&mut self) {
+            self.is_stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    /// An editor the bridge attached to and verified, with a long handshake time-out so that
+    /// a handshake that was tried would show as a long wait.
+    fn verified_attached_actor(world: &Shared, temp_project: &TempProject) -> TestActor {
+        let mut test_actor = new_actor(world, temp_project);
+        test_actor
+            .machine
+            .apply_decided(StateEvent::PeerVerified)
+            .unwrap();
+        test_actor.config.handshake_timeout_seconds = 30;
+        test_actor.config.unresponsive_timeout_seconds = 60;
+        test_actor
+    }
+
+    #[test]
+    fn a_silent_port_is_forwarded_to_without_a_handshake_when_the_editor_is_confirmed() {
+        let world = new_world();
+        let temp_project = TempProject::new("silent_port_no_handshake");
+        let mut test_actor = unresponsive_attached_actor(&world, &temp_project);
+        test_actor.config.handshake_timeout_seconds = 30;
+        let silent_peer = SilentPeer::start();
+        point_probe_at(&mut test_actor, silent_peer.port);
+        test_actor.verified_listener_pid = Some(5);
+        test_actor.listener_lookup = Box::new(|_| ListenerSnapshot {
+            is_lookup_successful: true,
+            sole_listener: Some(5),
+        });
+        let started_at = Instant::now();
+
+        let ensure_outcome = ensure_answer(&mut test_actor).unwrap().unwrap();
+
+        assert_eq!(ensure_outcome.state, EditorState::Unresponsive);
+        assert!(!silent_peer.was_asked_anything_but_the_ping());
+        assert!(started_at.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_silent_port_is_forwarded_to_when_no_listener_was_recorded() {
+        let world = new_world();
+        let temp_project = TempProject::new("silent_port_no_recorded_listener");
+        let mut test_actor = verified_attached_actor(&world, &temp_project);
+        let silent_peer = SilentPeer::start();
+        point_probe_at(&mut test_actor, silent_peer.port);
+        test_actor.last_healthy_at = Some(Instant::now());
+        assert_eq!(test_actor.verified_listener_pid, None);
+
+        let ensure_outcome = ensure_answer(&mut test_actor).unwrap().unwrap();
+
+        assert_eq!(ensure_outcome.state, EditorState::Running);
+        assert!(!silent_peer.was_asked_anything_but_the_ping());
+    }
+
+    #[test]
+    fn a_silent_port_with_no_known_editor_is_refused_without_a_handshake() {
+        let world = new_world();
+        let temp_project = TempProject::new("silent_port_no_ownership");
+        let mut test_actor = new_actor(&world, &temp_project);
+        test_actor.config.handshake_timeout_seconds = 30;
+        let silent_peer = SilentPeer::start();
+        point_probe_at(&mut test_actor, silent_peer.port);
+        assert_eq!(test_actor.machine.ownership(), Ownership::None);
+
+        let launch_error = ensure_answer(&mut test_actor).unwrap().unwrap_err();
+
+        assert_eq!(launch_error.kind, LaunchErrorKind::PortRefused);
+        assert_eq!(test_actor.machine.state(), EditorState::PortOccupied);
+        assert_eq!(
+            test_actor.machine.port_occupied_reason(),
+            Some(PortOccupiedReason::Unconfirmed)
+        );
+        assert!(!silent_peer.was_asked_anything_but_the_ping());
+    }
+
+    #[test]
+    fn a_silent_port_is_refused_when_it_is_not_held_by_the_process_this_bridge_launched() {
+        let world = new_world();
+        let temp_project = TempProject::new("silent_port_foreign_listener");
+        let mut test_actor = running_actor(&world, &temp_project);
+        test_actor.config.handshake_timeout_seconds = 30;
+        let silent_peer = SilentPeer::start();
+        point_probe_at(&mut test_actor, silent_peer.port);
+        test_actor.last_healthy_at = Some(Instant::now());
+
+        // The listener is this test process, which is not the fake editor process.
+        let launch_error = ensure_answer(&mut test_actor).unwrap().unwrap_err();
+
+        assert_eq!(launch_error.kind, LaunchErrorKind::PortRefused);
+        assert_eq!(test_actor.machine.state(), EditorState::PortOccupied);
+        assert!(world.borrow().kills.is_empty());
+        assert!(!silent_peer.was_asked_anything_but_the_ping());
+    }
+
+    #[test]
+    fn a_running_editor_that_was_heard_recently_stays_running_when_a_silent_port_is_forwarded_to() {
+        let world = new_world();
+        let temp_project = TempProject::new("silent_port_within_timeout");
+        let mut test_actor = verified_attached_actor(&world, &temp_project);
+        let silent_peer = SilentPeer::start();
+        point_probe_at(&mut test_actor, silent_peer.port);
+        test_actor.last_healthy_at = Some(Instant::now());
+
+        let ensure_outcome = ensure_answer(&mut test_actor).unwrap().unwrap();
+
+        assert_eq!(ensure_outcome.state, EditorState::Running);
+        assert_eq!(test_actor.machine.state(), EditorState::Running);
+    }
+
+    #[test]
+    fn a_running_editor_that_was_not_heard_for_the_timeout_is_recorded_as_not_answering() {
+        let world = new_world();
+        let temp_project = TempProject::new("silent_port_beyond_timeout");
+        let mut test_actor = verified_attached_actor(&world, &temp_project);
+        let silent_peer = SilentPeer::start();
+        point_probe_at(&mut test_actor, silent_peer.port);
+        test_actor.last_healthy_at = Instant::now().checked_sub(Duration::from_secs(120));
+        assert!(test_actor.last_healthy_at.is_some());
+
+        let ensure_outcome = ensure_answer(&mut test_actor).unwrap().unwrap();
+
+        assert_eq!(ensure_outcome.state, EditorState::Unresponsive);
+        assert_eq!(test_actor.machine.state(), EditorState::Unresponsive);
     }
 
     #[test]
@@ -4503,6 +4976,40 @@ mod tests {
         assert!(!test_actor.is_config_apply_pending);
     }
 
+    #[test]
+    fn a_launch_asked_for_while_a_reload_is_pending_is_refused_without_starting_anything() {
+        let world = new_world();
+        let temp_project = TempProject::new("reload_pending_launch");
+        let mut test_actor = new_actor(&world, &temp_project);
+        // A port nothing listens on, so the outcome does not depend on other processes of this
+        // machine, and a bridge that is allowed to launch.
+        point_probe_at(&mut test_actor, crate::http::test_server::closed_port());
+        test_actor.config.is_attach_only = false;
+        let state_before = test_actor.machine.state();
+        test_actor.is_config_apply_pending = true;
+
+        let (pending_reply, mut pending_receive) = oneshot::channel();
+        runtime().block_on(test_actor.dispatch(Command::Ensure(pending_reply)));
+
+        assert_eq!(
+            pending_receive.try_recv().unwrap().unwrap_err().kind,
+            LaunchErrorKind::ReloadInProgress
+        );
+        assert!(test_actor.owned.is_none());
+        assert_eq!(test_actor.machine.state(), state_before);
+        assert_eq!(world.borrow().next_pid, 4000);
+
+        // Control: once the reload is abandoned the same request starts a launch. A started
+        // launch holds its reply until the editor answers, so no answer has come yet.
+        runtime().block_on(test_actor.handle(Command::AbandonReload));
+        let (released_reply, mut released_receive) = oneshot::channel();
+        runtime().block_on(test_actor.dispatch(Command::Ensure(released_reply)));
+        assert!(test_actor.owned.is_some());
+        assert_eq!(test_actor.machine.state(), EditorState::Starting);
+        assert_eq!(test_actor.waiting.len(), 1);
+        assert!(released_receive.try_recv().is_err());
+    }
+
     // ----- ending ---------------------------------------------------------------------
 
     #[test]
@@ -4745,6 +5252,31 @@ mod tests {
     }
 
     #[test]
+    fn a_reload_cancelled_after_the_assessment_lets_launches_go_on() {
+        let (command_sender, mut command_receiver) = mpsc::unbounded_channel();
+        let lifecycle_handle = LifecycleHandle {
+            sender: command_sender,
+            guest_port: Arc::new(AtomicU16::new(NO_GUEST_PORT)),
+        };
+        runtime().block_on(async {
+            let reload = tokio::spawn(async move {
+                let _launch_hold = lifecycle_handle.release_launches_on_drop();
+                lifecycle_handle.prepare_config_reload().await;
+            });
+            assert!(matches!(
+                command_receiver.recv().await,
+                Some(Command::PrepareReload(_))
+            ));
+            reload.abort();
+            assert!(reload.await.unwrap_err().is_cancelled());
+        });
+        assert!(matches!(
+            command_receiver.try_recv(),
+            Ok(Command::AbandonReload)
+        ));
+    }
+
+    #[test]
     fn after_a_panic_every_request_is_answered_as_an_internal_error() {
         let world = new_world();
         let temp_project = TempProject::new("fault_requests");
@@ -4913,5 +5445,33 @@ mod tests {
 
         assert!(receive.try_recv().is_ok());
         assert!(world.borrow().kills.is_empty());
+    }
+
+    #[test]
+    fn a_launch_script_is_held_from_the_start_until_its_path_changes_or_the_bridge_exits() {
+        let temp_project = TempProject::new("script_hold");
+        let world = new_world();
+        world.borrow_mut().is_launch_script = true;
+        let mut bridge_config = test_config(&temp_project);
+        bridge_config.editor_path = "first.bat".to_owned();
+        let (mut test_actor, _handle): (TestActor, _) = LifecycleActor::with_platform(
+            bridge_config.clone(),
+            FakeProcesses(Rc::clone(&world)),
+            FakeLauncher(Rc::clone(&world)),
+        );
+        assert_eq!(world.borrow().held_scripts, ["first.bat"]);
+
+        test_actor.begin_launch(false).unwrap();
+        assert_eq!(world.borrow().held_scripts, ["first.bat"]);
+
+        test_actor.on_reload_applied(bridge_config.clone());
+        assert_eq!(world.borrow().held_scripts, ["first.bat"]);
+
+        bridge_config.editor_path = "second.bat".to_owned();
+        test_actor.on_reload_applied(bridge_config);
+        assert_eq!(world.borrow().held_scripts, ["second.bat"]);
+
+        test_actor.stop_at_exit();
+        assert!(world.borrow().held_scripts.is_empty());
     }
 }

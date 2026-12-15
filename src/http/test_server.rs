@@ -4,9 +4,11 @@
 //! the probe can be tested against each kind of editor behaviour without a real editor.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::net::TcpSocket;
 
 use crate::http::client::{JSON_CONTENT_TYPE, LOOPBACK_HOST, STATUS_OK};
 
@@ -115,14 +117,19 @@ pub(crate) fn serve(server_script: Script) -> u16 {
     port
 }
 
-/// A port nothing listens on: it was free a moment ago and its listener is gone.
+/// A port nothing listens on. The socket stays bound without listening until the test process
+/// ends, so a server of a test running in parallel cannot be given the same port.
 pub(crate) fn closed_port() -> u16 {
-    let tcp_listener =
-        TcpListener::bind((LOOPBACK_HOST, ANY_FREE_PORT)).expect("a loopback port can be bound");
-    tcp_listener
+    let reserved_socket = TcpSocket::new_v4().expect("a socket can be created");
+    reserved_socket
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, ANY_FREE_PORT)))
+        .expect("a loopback port can be bound");
+    let port = reserved_socket
         .local_addr()
-        .expect("a bound listener has an address")
-        .port()
+        .expect("a bound socket has an address")
+        .port();
+    std::mem::forget(reserved_socket);
+    port
 }
 
 /// Serve one connection according to `script`.

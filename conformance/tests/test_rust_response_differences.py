@@ -2,19 +2,18 @@
 
 """Expectations for the Rust bridge's intended differences from the 1.3.x Python bridge.
 
-Every test is rust_only and names the registered difference it stands for (harness/known_differences.py). The
+Every rust_only test names the registered difference it stands for (harness/known_differences.py). The
 Python bridge is only observed through the observation recorder; its own expectations are not changed.
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from typing import Any, Final
 
 import pytest
 
-from harness.bridge_process import BridgeProcess
+from harness.bridge_process import BridgeProcess, parse_envelope
 from harness.fake_ue_server import (
     HTTP_STATUS_COMMAND,
     RESTART_COMMAND,
@@ -42,14 +41,14 @@ def _call_execute(bridge: BridgeProcess, arguments: dict[str, Any]) -> dict[str,
     """Call uaip_execute and return the envelope the bridge put in the text content."""
     response = bridge.request("tools/call", {"name": "uaip_execute", "arguments": arguments})
     assert response is not None
-    return json.loads(response["result"]["content"][0]["text"])
+    return parse_envelope(response["result"]["content"][0]["text"])
 
 
 def _call_tool(bridge: BridgeProcess, name: str) -> dict[str, Any]:
     """Call a tool without arguments and return the envelope the bridge put in the text content."""
     response = bridge.request("tools/call", {"name": name, "arguments": {}})
     assert response is not None
-    return json.loads(response["result"]["content"][0]["text"])
+    return parse_envelope(response["result"]["content"][0]["text"])
 
 
 def _forced_status_envelope(
@@ -142,7 +141,8 @@ def test_a_declined_restart_puts_the_remedy_in_the_error_message(attached_bridge
     assert envelope["ErrorCode"] == "PreconditionFailed"
     assert envelope["ErrorMessage"] == "The restart was declined. Save your work, then call RestartEditor again."
     assert "Remedy" not in envelope["Result"]
-    assert envelope["SuggestedCommands"] == ["UAIP.Editor.Workspace.RestartEditor"]
+    assert envelope["Result"]["SuggestedCommands"] == ["UAIP.Editor.Workspace.RestartEditor"]
+    assert "SuggestedCommands" not in envelope
 
 
 @pytest.mark.rust_only
@@ -163,3 +163,42 @@ def test_a_caller_session_id_is_replaced_whatever_its_letter_case(
     assert len(echo_requests) == 1
     session_keys = [key for key in echo_requests[0]["ArgumentKeys"] if key.lower() == _SESSION_ID_KEY.lower()]
     assert session_keys == [_SESSION_ID_KEY]
+
+
+@pytest.mark.parametrize(
+    ("uaip_version", "is_accepted"),
+    [("1.1.9", False), ("1.3.0", True), ("1.10.0", True), ("2.0.0", True), ("1.2.0-rc.1", False), ("2.0.0-rc.1", True)],
+)
+def test_the_versions_an_editor_reports_are_judged_alike(
+    attached_bridge: AttachedBridgeFactory,
+    uaip_version: str,
+    is_accepted: bool,
+) -> None:
+    """Both bridges order the versions alike; the cases stay clear of their floors (1.2.0 and 1.3.0), which differ."""
+    bridge, server, _project = attached_bridge()
+    server.uaip_version = uaip_version
+    bridge.initialize()
+
+    response = bridge.request(
+        "tools/call",
+        {"name": "uaip_execute", "arguments": {"CommandName": "UAIP.Test.Echo", "Params": {}}},
+    )
+    assert response is not None
+    # The 1.3.x bridge refuses with plain text, so only the text of a success is an envelope in both.
+    text = response["result"]["content"][0]["text"]
+    assert ("version incompatible" not in text) == is_accepted, text
+
+
+@pytest.mark.rust_only
+@pytest.mark.difference("X-17")
+@pytest.mark.parametrize("uaip_version", ["1.3.0-1", "1.3.0.1", "V2.0.0", "2.0.0rc1"])
+def test_a_version_only_pep_440_accepts_is_refused(attached_bridge: AttachedBridgeFactory, uaip_version: str) -> None:
+    """A spelling outside Semantic Versioning is below the floor or unreadable, never accepted by guess."""
+    bridge, server, _project = attached_bridge()
+    server.uaip_version = uaip_version
+    bridge.initialize()
+
+    refused = _call_execute(bridge, {"CommandName": "UAIP.Test.Echo", "Params": {}})
+
+    assert refused["Success"] is False
+    assert refused["ErrorCode"] == "PreconditionFailed"

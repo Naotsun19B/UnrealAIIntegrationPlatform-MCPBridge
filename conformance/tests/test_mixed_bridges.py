@@ -16,7 +16,7 @@ from typing import Final
 
 import pytest
 
-from harness.bridge_process import BridgeProcess
+from harness.bridge_process import BridgeProcess, parse_envelope
 from harness.bridge_target import KIND_PYTHON, KIND_RUST
 from harness.fake_editor import RECORD_PATH_VARIABLE
 from harness.fake_ue_server import FakeUeServer
@@ -90,17 +90,21 @@ def test_a_second_bridge_of_the_other_kind_is_refused_the_lock(
         _launch_environment(project, fake_editor_executable, second_record),
     )
     second_bridge.initialize()
-    second_envelope = second_bridge.call_tool(
-        "uaip_execute",
-        {"CommandName": "UAIP.Core.HealthCheck"},
+    second_response = second_bridge.request(
+        "tools/call",
+        {"name": "uaip_execute", "arguments": {"CommandName": "UAIP.Core.HealthCheck"}},
         timeout_seconds=_LAUNCH_TIMEOUT_SECONDS,
     )
 
-    assert second_envelope is not None
-    assert second_envelope["Success"] is False
+    # The Python bridge words this refusal as plain text, the Rust bridge as an envelope.
+    assert second_response is not None
+    assert second_response["result"]["isError"] is True
+    refusal_text = second_response["result"]["content"][0]["text"]
     assert not second_record.exists(), "the refused bridge must not have launched an editor"
     if second_kind == KIND_RUST:
-        assert second_envelope["ErrorCode"] == "TooManyRequests"
+        assert parse_envelope(refusal_text)["ErrorCode"] == "TooManyRequests"
+    else:
+        assert "already driving this project" in refusal_text
 
 
 @pytest.mark.windows_only
