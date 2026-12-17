@@ -12,13 +12,13 @@ Rust で書かれた単一の Windows 実行ファイルです。AI クライア
 
 > [!IMPORTANT]
 > **この Bridge は、いち早く試したい方向けの試験版（リリース候補）です。** 正式版は UAIP 2.0.0 からです。
-> UAIP 1.3.x では、引き続き **Python 版の Bridge** をおすすめします。[プラグインのドキュメントの Releases](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/releases) から `UAIP-MCPBridge-<version>.zip` をダウンロードし、[接続方法](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/blob/master/docs/ja/connections.md) に従ってください。
+> UAIP 1.3.x では、引き続き **Python 版の Bridge** をおすすめします。[MCP Bridge (Python) 1.3.1](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-MCPBridge/releases/tag/MCPBridge-v1.3.1) をダウンロードし、[Python 版のドキュメント](python/README.md) に従ってください。
 
 ## どちらの Bridge を使うか
 
 | 状況 | Bridge |
 |---|---|
-| UAIP 1.3.x を普段の作業で使う | Python 版 |
+| UAIP 1.3.x 以前を普段の作業で使う | [Python 版](python/README.md) |
 | UAIP 1.3.x で、新しい Bridge を試したい | この Bridge（試験版）。Python 版と**別のフォルダ**に入れます |
 | UAIP 2.0.0 以降（未リリース） | この Bridge（正式版） |
 
@@ -49,6 +49,7 @@ Rust で書かれた単一の Windows 実行ファイルです。AI クライア
 | [互換性](compatibility.md) | 対応する UAIP の版、1.3.x での制限、Python 版との違い |
 | [トラブルシューティング](troubleshooting.md) | 起動・インストール・接続の問題 |
 | [開発](development.md) | ソースからのビルドとリリース |
+| **[Python 版の Bridge（1.x）](python/README.md)** | Python 版のダウンロード・インストール・使い方・設定・トラブルシューティング・変更履歴 |
 
 プラグイン本体（コマンド・Capability・安全性）の説明は、[プラグインのドキュメントリポジトリ](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/blob/master/docs/ja/overview.md) にあります。
 

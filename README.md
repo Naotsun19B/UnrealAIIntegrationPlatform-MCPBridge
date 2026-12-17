@@ -12,13 +12,13 @@ The bridge is a single Windows executable written in Rust. It speaks MCP over st
 
 > [!IMPORTANT]
 > **This bridge is a release candidate, for those who want to try it early.** The official version starts with UAIP 2.0.0.
-> With UAIP 1.3.x, the recommended bridge is still the **Python bridge**: download `UAIP-MCPBridge-<version>.zip` from the [plugin documentation's Releases](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/releases) and follow [Connection Methods](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/blob/master/docs/en/connections.md).
+> With UAIP 1.3.x, the recommended bridge is still the **Python bridge**: download [MCP Bridge (Python) 1.3.1](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-MCPBridge/releases/tag/MCPBridge-v1.3.1) and follow [its documentation](docs/en/python/README.md).
 
 ## Which bridge should I use?
 
 | Your situation | Bridge |
 |---|---|
-| UAIP 1.3.x, everyday work | Python bridge |
+| UAIP 1.3.x and earlier, everyday work | [Python bridge](docs/en/python/README.md) |
 | UAIP 1.3.x, and you want to try the new bridge | This bridge (release candidate), installed **next to** the Python bridge |
 | UAIP 2.0.0 and later (not released yet) | This bridge (official version) |
 
@@ -49,6 +49,7 @@ To go back, restore the old entry. See [Installation](docs/en/installation.md) f
 | [Compatibility](docs/en/compatibility.md) | Supported UAIP versions, limits with 1.3.x, differences from the Python bridge |
 | [Troubleshooting](docs/en/troubleshooting.md) | Startup, installation and connection problems |
 | [Development](docs/en/development.md) | Building from source and releasing |
+| **[Python bridge (1.x)](docs/en/python/README.md)** | Download, installation, usage, configuration, troubleshooting and changelog of the Python bridge |
 
 The plugin itself (commands, capabilities, safety) is documented in the [plugin documentation repository](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document).
 

@@ -5,7 +5,7 @@
 How to verify the download, install the bridge, register it in your AI client, update it, and go back to the Python bridge.
 
 > [!IMPORTANT]
-> **This bridge is a release candidate.** The official version starts with UAIP 2.0.0. With UAIP 1.3.x, the recommended bridge is still the Python one ([Connection Methods](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/blob/master/docs/en/connections.md)). Read [Compatibility](compatibility.md) first.
+> **This bridge is a release candidate.** The official version starts with UAIP 2.0.0. With UAIP 1.3.x, the recommended bridge is still the Python one ([Python bridge](python/README.md)). Read [Compatibility](compatibility.md) first.
 
 ---
 

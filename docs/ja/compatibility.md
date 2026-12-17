@@ -8,7 +8,7 @@
 
 | Bridge | UAIP 1.3.x | UAIP 2.0.0 以降 |
 |---|---|---|
-| **Python 版 1.3.x**（[ダウンロード](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/releases)） | **おすすめ** | この Bridge に置き換わります |
+| **Python 版 1.3.x**（[ダウンロード](python/README.md)） | **おすすめ** | この Bridge に置き換わります |
 | **この Bridge の試験版**（`2.0.0-rc.*`） | 試せます | 接続を断られます。正式版を入れてください |
 | **この Bridge の 2.0.0**（未リリース） | 対象外 | **必須** |
 

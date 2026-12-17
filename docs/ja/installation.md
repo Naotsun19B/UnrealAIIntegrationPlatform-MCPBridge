@@ -5,7 +5,7 @@
 ダウンロードの確認、インストール、AI クライアントへの登録、更新、Python 版への戻し方を説明します。
 
 > [!IMPORTANT]
-> **この Bridge は試験版（リリース候補）です。** 正式版は UAIP 2.0.0 からです。UAIP 1.3.x では、引き続き Python 版の Bridge をおすすめします（[接続方法](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/blob/master/docs/ja/connections.md)）。先に [互換性](compatibility.md) を読んでください。
+> **この Bridge は試験版（リリース候補）です。** 正式版は UAIP 2.0.0 からです。UAIP 1.3.x では、引き続き Python 版の Bridge をおすすめします（[Python 版の Bridge](python/README.md)）。先に [互換性](compatibility.md) を読んでください。
 
 ---
 

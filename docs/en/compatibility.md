@@ -8,7 +8,7 @@ Which UAIP version each bridge works with, what is limited with UAIP 1.3.x, and 
 
 | Bridge | UAIP 1.3.x | UAIP 2.0.0 and later |
 |---|---|---|
-| **Python bridge 1.3.x** ([download](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/releases)) | **Recommended** | Replaced by this bridge |
+| **Python bridge 1.3.x** ([download](python/README.md)) | **Recommended** | Replaced by this bridge |
 | **This bridge, release candidates** (`2.0.0-rc.*`) | Can be tried | Refused; install the official version |
 | **This bridge, 2.0.0** (not released yet) | Not supported | **Required** |
 
