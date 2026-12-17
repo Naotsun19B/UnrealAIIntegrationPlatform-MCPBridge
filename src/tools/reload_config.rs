@@ -19,7 +19,10 @@ use crate::config::launch_args::{
     find_agent_launch_argument_refusal, find_reload_only_refusals, is_uaip_ini_override_argument,
     validate_editor_extra_arguments, ReloadOnlyRefusal,
 };
-use crate::config::load::{load_config_from_process_environment, Config};
+use crate::config::load::{
+    config_keys, load_config_from_process_environment, Config, ConfigErrorKind,
+    ConfigValidationError,
+};
 use crate::http::client::HttpClient;
 use crate::lifecycle::actor::{LifecycleHandle, LifecycleStatus, ReloadCheck, ReloadPreparation};
 use crate::lifecycle::identity::lexical_project_path_key;
@@ -1183,15 +1186,30 @@ fn resolve_editor_path(override_path: &str, current_path: &str, file_path: &str)
 /// startup settings do not allow, so the first configuration that loads (`loaded_config`, with
 /// the startup-only settings put back) is the base instead: the values a restart would read.
 /// The arguments of the request are still compared with it.
+///
+/// A bridge whose configuration loaded but lacked a required path did start with values somebody
+/// chose. Those stay the base, and only the missing paths are taken from the file, so that
+/// supplying them is not a change while everything else is still held to its startup value.
 fn select_comparison_base(
     running_config: &Config,
     loaded_config: &Config,
-    has_config_error: bool,
+    config_error: Option<&ConfigValidationError>,
 ) -> Config {
-    if has_config_error {
-        loaded_config.clone()
-    } else {
-        running_config.clone()
+    match config_error.map(|validation_error| validation_error.kind) {
+        None => running_config.clone(),
+        Some(ConfigErrorKind::MissingRequired) => {
+            let mut comparison_base = running_config.clone();
+            for missing_key in running_config.find_missing_required_values() {
+                match missing_key {
+                    config_keys::EDITOR_PATH => {
+                        comparison_base.editor_path = loaded_config.editor_path.clone();
+                    }
+                    _ => comparison_base.uproject_path = loaded_config.uproject_path.clone(),
+                }
+            }
+            comparison_base
+        }
+        Some(_) => loaded_config.clone(),
     }
 }
 
@@ -1326,8 +1344,9 @@ async fn reload(
         notes.push(startup_knob_note(&changed_startup_knobs));
     }
 
-    let has_config_error = shared_state.current_config_error().is_some();
-    let current = select_comparison_base(&running, &new_config, has_config_error);
+    let config_error = shared_state.current_config_error();
+    let has_config_error = config_error.is_some();
+    let current = select_comparison_base(&running, &new_config, config_error.as_ref());
 
     // Assessed before the overrides, so the values the file itself holds are compared.
     let file_state = assess_config_file_state(&current, &new_config, &changed_startup_knobs);
@@ -1791,10 +1810,34 @@ mod tests {
         let running_config = base_config();
         let mut loaded_config = base_config();
         loaded_config.editor_path = "C:\\UE\\Editor.exe".to_owned();
-        let recovered = select_comparison_base(&running_config, &loaded_config, true);
+        let damaged = ConfigValidationError {
+            kind: ConfigErrorKind::NotJson,
+            key: None,
+            message: "damaged".to_owned(),
+        };
+        let recovered = select_comparison_base(&running_config, &loaded_config, Some(&damaged));
         assert_eq!(recovered.editor_path, loaded_config.editor_path);
-        let usual = select_comparison_base(&running_config, &loaded_config, false);
+        let usual = select_comparison_base(&running_config, &loaded_config, None);
         assert_eq!(usual.editor_path, running_config.editor_path);
+    }
+
+    #[test]
+    fn only_the_missing_paths_are_taken_from_the_repaired_file() {
+        let mut running_config = base_config();
+        running_config.editor_path = "C:/UE/Editor.exe".to_owned();
+        let missing_paths = running_config
+            .validate_required_paths()
+            .expect_err("the project path is missing");
+        let mut loaded_config = base_config();
+        loaded_config.editor_path = "D:/Other.exe".to_owned();
+        loaded_config.uproject_path = "D:/P/a.uproject".to_owned();
+        loaded_config.is_scenario_enabled = !running_config.is_scenario_enabled;
+
+        let base = select_comparison_base(&running_config, &loaded_config, Some(&missing_paths));
+
+        assert_eq!(base.uproject_path, "D:/P/a.uproject");
+        assert_eq!(base.editor_path, "C:/UE/Editor.exe");
+        assert_eq!(base.is_scenario_enabled, running_config.is_scenario_enabled);
     }
 
     #[test]

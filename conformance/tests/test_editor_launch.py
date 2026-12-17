@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -88,6 +89,51 @@ def test_launch_arguments(
     assert arguments[0] == str(project.project_file)
     assert arguments[1:4] == ["-uaip-mcp-enable", f"-uaip-http-port={port}", "-nopause"]
     assert "-unattended" in arguments
+
+
+@pytest.mark.windows_only
+@pytest.mark.rust_only
+@pytest.mark.difference("X-02")
+@pytest.mark.parametrize("is_attach_only", [False, True])
+def test_a_missing_project_path_is_refused_at_once_and_repaired_by_a_reload(
+    is_attach_only: bool,
+    start_bridge: Callable[..., BridgeProcess],
+    fake_editor_executable: Path,
+    tmp_path: Path,
+) -> None:
+    """Without a project path no editor is launched and the call does not wait; setting it and reloading repairs it."""
+    project = make_project(tmp_path)
+    record_path = tmp_path / "editor-record.json"
+    environment = {
+        "UAIP_HTTP_PORT": str(find_free_port()),
+        "UAIP_UE_EDITOR_PATH": str(fake_editor_executable),
+        RECORD_PATH_VARIABLE: str(record_path),
+    }
+    if is_attach_only:
+        environment["UAIP_ATTACH_ONLY"] = "1"
+    bridge = start_bridge(environment, {"launch_attended": False})
+    assert bridge.initialize() is not None
+
+    began_at = time.monotonic()
+    refused = bridge.call_tool("uaip_execute", {"CommandName": "UAIP.Core.HealthCheck"})
+    elapsed_seconds = time.monotonic() - began_at
+    status = bridge.call_tool("uaip_get_editor_status", {})
+
+    assert refused is not None and refused["ErrorCode"] == "ConfigValidationError", refused
+    assert "uproject_path" in refused["ErrorMessage"]
+    assert elapsed_seconds < _IMMEDIATE_ANSWER_SECONDS
+    assert "uproject_path" in bridge.stderr_text
+    assert status is not None and status["Success"] is True
+    assert not record_path.exists(), "an editor was launched without a project"
+
+    config_path = tmp_path / "bridge" / "config.json"
+    config_path.write_text(json.dumps({"uproject_path": str(project.project_file)}), encoding="utf-8")
+    reloaded = bridge.call_tool("uaip_reload_config", {})
+    assert reloaded is not None and reloaded["Success"] is True, reloaded
+    if not is_attach_only:
+        repaired = bridge.call_tool("uaip_execute", {"CommandName": "UAIP.Core.HealthCheck"}, timeout_seconds=180.0)
+        assert repaired is not None and repaired["Success"] is True, repaired
+        assert read_record(record_path)["Args"][0] == str(project.project_file)  # type: ignore[index]
 
 
 @pytest.mark.windows_only

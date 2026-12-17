@@ -5,7 +5,7 @@
 [Codex CLI](https://github.com/openai/codex) is OpenAI's official coding CLI. MCP servers are registered through `~/.codex/config.toml` (TOML, not JSON).
 
 > [!NOTE]
-> **Trying a release candidate with UAIP 1.3.x?** The folder is the one you passed to `--dest` (for example `Plugins/UAIPMCPBridgeRust/`), not `Plugins/UAIPMCPBridge/` as in the examples below. UAIP 1.3.x does not ship the usage guides, so `uaip_read_guide` returns an error: **keep the guide files you have and the instructions that point at them**. What this page says about deleting them applies to UAIP 2.0.0 and later.
+> **Trying a release candidate with UAIP 1.3.x?** The folder is the one you passed to `--dest` (for example `Plugins/UAIPMCPBridgeRust/`), not `Plugins/UAIPMCPBridge/` as in the examples below. UAIP 1.3.x does not ship the usage guides, so `uaip_read_guide` only tells the AI to go on without them: **keep the guide files you have and the instructions that point at them**. What this page says about deleting them applies to UAIP 2.0.0 and later.
 
 ---
 

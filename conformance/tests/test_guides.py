@@ -46,6 +46,15 @@ _REFUSED_NAMES: Final[tuple[str, ...]] = (
 )
 
 
+def _write_plugin_without_guides(plugin_directory: Path, version: str) -> None:
+    """Write a plugin directory that holds a descriptor of the given version and no Guides directory."""
+    plugin_directory.mkdir(parents=True, exist_ok=True)
+    (plugin_directory / _PLUGIN_DESCRIPTOR_NAME).write_text(
+        json.dumps({"FileVersion": 3, "VersionName": version}),
+        encoding="utf-8",
+    )
+
+
 def _write_plugin(plugin_directory: Path, content: str) -> None:
     """Write a plugin directory that holds the guide used by the tests."""
     guides_directory = plugin_directory / "Guides"
@@ -159,3 +168,36 @@ def test_an_unknown_guide_name_is_refused(attached_bridge: AttachedBridgeFactory
     assert unknown["ErrorCode"] == "InvalidParams"
     assert listing["Success"] is True
     assert [guide["Name"] for guide in listing["Result"]["Guides"]] == [_GUIDE_NAME]
+
+
+@pytest.mark.rust_only
+@pytest.mark.difference("X-11")
+@pytest.mark.parametrize("arguments", [{}, {"Name": "index"}])
+def test_a_plugin_version_without_guides_says_to_go_on(
+    attached_bridge: AttachedBridgeFactory,
+    arguments: dict[str, Any],
+) -> None:
+    """UAIP 1.3.x ships no guides, so the answer is a success that says so and tells the caller to continue."""
+    bridge, _server, project = attached_bridge()
+    bridge.initialize()
+    _write_plugin_without_guides(project.directory / "Plugins" / "Uaip", "1.3.1")
+
+    envelope = _read_guide(bridge, arguments)
+
+    assert envelope["Success"] is True, envelope
+    assert envelope["Result"]["GuidesShipped"] is False
+    assert "continue" in envelope["Result"]["Message"]
+
+
+@pytest.mark.rust_only
+@pytest.mark.difference("X-11")
+def test_missing_guides_of_a_version_that_ships_them_are_a_failure(attached_bridge: AttachedBridgeFactory) -> None:
+    """A 2.0.0 plugin without its Guides directory is damaged, and the answer does not hide it."""
+    bridge, _server, project = attached_bridge()
+    bridge.initialize()
+    _write_plugin_without_guides(project.directory / "Plugins" / "Uaip", "2.0.0")
+
+    envelope = _read_guide(bridge, {"Name": "index"})
+
+    assert envelope["Success"] is False
+    assert envelope["ErrorCode"] == "PreconditionFailed"

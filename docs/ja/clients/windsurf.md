@@ -5,7 +5,7 @@
 [Windsurf](https://codeium.com/windsurf) は Codeium が開発する AI ファースト IDE です。MCP サーバの登録は `mcp_config.json` 経由で行います。
 
 > [!NOTE]
-> **UAIP 1.3.x で試験版を試す場合**: 配置先は、下の例の `Plugins/UAIPMCPBridge/` ではなく、`--dest` に渡したフォルダ（`Plugins/UAIPMCPBridgeRust/` など）です。また、UAIP 1.3.x にはガイドが同梱されていないので、`uaip_read_guide` はエラーを返します。**今あるガイドのファイルと、それを指す指示は残してください**。このページにある、それらを削除する説明は UAIP 2.0.0 以降の話です。
+> **UAIP 1.3.x で試験版を試す場合**: 配置先は、下の例の `Plugins/UAIPMCPBridge/` ではなく、`--dest` に渡したフォルダ（`Plugins/UAIPMCPBridgeRust/` など）です。また、UAIP 1.3.x にはガイドが同梱されていないので、`uaip_read_guide` は「ガイドなしでそのまま続けてよい」と AI に伝えるだけです。**今あるガイドのファイルと、それを指す指示は残してください**。このページにある、それらを削除する説明は UAIP 2.0.0 以降の話です。
 
 ---
 

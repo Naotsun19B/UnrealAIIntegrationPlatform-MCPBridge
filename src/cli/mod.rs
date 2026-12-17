@@ -101,7 +101,9 @@ fn run_version_command(command_arguments: &[String]) -> i32 {
 
 /// The configuration to start with. When it cannot be loaded the defaults stand in and the
 /// error is kept, so the bridge serves fail-closed (it refuses to launch or forward anything
-/// until a reload succeeds) instead of exiting.
+/// until a reload succeeds) instead of exiting. A configuration that loads but lacks a required
+/// path is kept as it is, with the same kind of error: an editor launched without a project
+/// would never answer, and the call would only end in the startup timeout.
 fn load_startup_config() -> (Config, Option<ConfigValidationError>, StartupSettings) {
     let config_path = default_config_path();
     match load_config_from_process_environment(&config_path) {
@@ -125,16 +127,25 @@ fn load_startup_config() -> (Config, Option<ConfigValidationError>, StartupSetti
             }
             let startup = StartupSettings::capture(Some(&loaded.config), &process_environment);
             log_startup_setting_warnings(&startup);
-            (loaded.config, None, startup)
+            let required_paths_error = loaded.config.validate_required_paths().err();
+            if let Some(validation_error) = &required_paths_error {
+                report_startup_config_error(validation_error);
+            }
+            (loaded.config, required_paths_error, startup)
         }
         Err(load_error) => {
-            log::error(LOGGER, &load_error.message);
-            eprintln!("{}", load_error.message);
+            report_startup_config_error(&load_error);
             let startup = StartupSettings::capture(None, &process_environment);
             log_startup_setting_warnings(&startup);
             (stand_in_values(&config_path), Some(load_error), startup)
         }
     }
+}
+
+/// Report a configuration the bridge cannot use, in the log and on standard error.
+fn report_startup_config_error(validation_error: &ConfigValidationError) {
+    log::error(LOGGER, &validation_error.message);
+    eprintln!("{}", validation_error.message);
 }
 
 /// Write each startup-setting warning to the log once.

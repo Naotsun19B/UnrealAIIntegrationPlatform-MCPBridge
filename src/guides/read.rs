@@ -35,6 +35,10 @@ const VERSION_NAME_KEY: &str = "VersionName";
 /// Name of the version in the messages of the version parser.
 const PLUGIN_VERSION_SUBJECT: &str = "plugin";
 
+/// The first major plugin version whose releases ship the guides. An older plugin without a
+/// `Guides` directory is complete; a newer one is damaged.
+const FIRST_MAJOR_VERSION_WITH_GUIDES: u64 = 2;
+
 /// The byte order mark some editors put in front of UTF-8 text.
 const BYTE_ORDER_MARK: char = '\u{feff}';
 
@@ -58,6 +62,9 @@ pub(crate) enum GuideError {
         /// The places that were searched, and the layers that could not be built.
         searched: Vec<String>,
     },
+
+    /// The plugin is of a version that does not ship guides, and it has none.
+    NotShipped,
 
     /// The guide is larger than the limit.
     TooLarge {
@@ -92,6 +99,12 @@ impl fmt::Display for GuideError {
                 "The UAIP plugin was not found. Searched: {}.",
                 searched.join("; ")
             ),
+            Self::NotShipped => {
+                write!(
+                    formatter,
+                    "This version of the UAIP plugin ships no guides."
+                )
+            }
             Self::TooLarge { size_bytes } => write!(
                 formatter,
                 "The guide is {size_bytes} bytes, over the limit of {MAX_GUIDE_BYTES} bytes."
@@ -189,7 +202,7 @@ pub(crate) fn locate_plugin(
 
 /// The guides of the plugin, by name.
 pub(crate) fn list_guides(plugin_source: &PluginSource) -> Result<Vec<GuideSummary>, GuideError> {
-    let guides_directory = plugin_source.plugin_directory.join(GUIDES_DIRECTORY);
+    let guides_directory = find_guides_directory(plugin_source)?;
     let entries = fs::read_dir(&guides_directory).map_err(read_failed)?;
     let mut guides = Vec::new();
     for entry in entries.flatten() {
@@ -214,13 +227,34 @@ pub(crate) fn list_guides(plugin_source: &PluginSource) -> Result<Vec<GuideSumma
     Ok(guides)
 }
 
+/// The `Guides` directory of the plugin, or [`GuideError::NotShipped`] when there is none and the
+/// plugin's version is known to come without one. A directory that is missing from any other
+/// plugin is left for the caller to fail on.
+fn find_guides_directory(plugin_source: &PluginSource) -> Result<PathBuf, GuideError> {
+    let guides_directory = plugin_source.plugin_directory.join(GUIDES_DIRECTORY);
+    let is_absent = fs::symlink_metadata(&guides_directory)
+        .is_err_and(|io_error| io_error.kind() == io::ErrorKind::NotFound);
+    if is_absent && is_version_without_guides(plugin_source.plugin_version.as_deref()) {
+        return Err(GuideError::NotShipped);
+    }
+    Ok(guides_directory)
+}
+
+/// Whether releases of this plugin version ship no guides. A version that is missing or cannot be
+/// parsed is not one of them, because the missing guides may then be a damaged installation.
+fn is_version_without_guides(plugin_version: Option<&str>) -> bool {
+    plugin_version
+        .and_then(|version_text| parse_version(version_text, PLUGIN_VERSION_SUBJECT).ok())
+        .is_some_and(|version| version.major < FIRST_MAJOR_VERSION_WITH_GUIDES)
+}
+
 /// The text of one guide.
 pub(crate) fn read_guide(plugin_source: &PluginSource, name: &str) -> Result<String, GuideError> {
     if !is_valid_guide_name(name) {
         return Err(GuideError::InvalidName);
     }
 
-    let guides_directory = plugin_source.plugin_directory.join(GUIDES_DIRECTORY);
+    let guides_directory = find_guides_directory(plugin_source)?;
     // The base is the final path of the Guides directory, so a Guides directory that is itself
     // a junction is accepted, and nothing else is.
     let base = fs::canonicalize(&guides_directory).map_err(read_failed)?;
@@ -429,6 +463,36 @@ mod tests {
             read_guide(&plugin_source, "../index"),
             Err(GuideError::InvalidName)
         );
+    }
+
+    #[test]
+    fn missing_guides_are_expected_only_of_a_version_that_ships_none() {
+        let scratch_directory = Scratch::new();
+        let mut plugin_source = source_of(scratch_directory.plugin("Uaip", "1.3.1"));
+
+        for version_without_guides in ["1.3.0", "1.3.1", "1.9"] {
+            plugin_source.plugin_version = Some(version_without_guides.to_owned());
+            assert_eq!(list_guides(&plugin_source), Err(GuideError::NotShipped));
+            assert_eq!(
+                read_guide(&plugin_source, "index"),
+                Err(GuideError::NotShipped)
+            );
+            assert_eq!(
+                read_guide(&plugin_source, "../index"),
+                Err(GuideError::InvalidName)
+            );
+        }
+        for other_version in [Some("2.0.0"), Some("not a version"), None] {
+            plugin_source.plugin_version = other_version.map(str::to_owned);
+            assert!(matches!(
+                list_guides(&plugin_source),
+                Err(GuideError::ReadFailed { .. })
+            ));
+            assert!(matches!(
+                read_guide(&plugin_source, "index"),
+                Err(GuideError::ReadFailed { .. })
+            ));
+        }
     }
 
     #[test]

@@ -166,8 +166,9 @@ fn resolve_editor_path(configured_editor_path: &str) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(configured_editor_path))
 }
 
-/// Build the launch request. A `=` in the project path is refused here because the editor
-/// would read it as a key/value separator.
+/// Build the launch request. An empty project path is refused here because the editor would open
+/// its project browser and never answer, and a `=` in it because the editor would read it as a
+/// key/value separator.
 pub(crate) fn build_launch_request(
     bridge_config: &Config,
 ) -> Result<EditorLaunchRequest, LaunchError> {
@@ -183,6 +184,13 @@ pub(crate) fn build_launch_request(
             "editor_path is not configured, so the editor cannot be launched.",
         )
         .refused_by(LaunchRefusalKind::EditorPathInvalid));
+    }
+    if bridge_config.uproject_path.is_empty() {
+        return Err(LaunchError::new(
+            LaunchErrorKind::Configuration,
+            "uproject_path is not configured, so the editor cannot be launched.",
+        )
+        .refused_by(LaunchRefusalKind::ProjectPathArgument));
     }
     if bridge_config.uproject_path.contains(ARGUMENT_SEPARATOR) {
         return Err(LaunchError::new(
@@ -242,6 +250,23 @@ mod tests {
         });
         assert_eq!(launch_error.kind, LaunchErrorKind::Configuration);
         assert_eq!(launch_error.message, "refused");
+    }
+
+    #[test]
+    fn a_launch_without_a_project_path_is_refused() {
+        let mut bridge_config =
+            crate::config::load::load_config(Path::new("no-such-config-file.json"), &|_: &str| {
+                None
+            })
+            .expect("the defaults load")
+            .config;
+        bridge_config.editor_path = "C:/UE/UnrealEditor.exe".to_owned();
+
+        let launch_error =
+            build_launch_request(&bridge_config).expect_err("the project path is missing");
+
+        assert_eq!(launch_error.kind, LaunchErrorKind::Configuration);
+        assert!(launch_error.message.contains("uproject_path"));
     }
 
     #[test]

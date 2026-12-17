@@ -628,9 +628,9 @@ impl Config {
             ConfigErrorKind::MissingRequired,
             missing.first().copied(),
             format!(
-                "The MCP bridge cannot start because the following required values are not \
-set:\n  - {}\nSet them in your MCP client's env block (preferred) or in config.json next to \
-the bridge executable.",
+                "The following required values are not set:\n  - {}\nSet them in your MCP \
+client's env block (preferred; it is read when the bridge starts) or in config.json next to the \
+bridge executable.",
                 details.join("\n  - ")
             ),
         ))

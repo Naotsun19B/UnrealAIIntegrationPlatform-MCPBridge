@@ -52,6 +52,21 @@ const OTHER_CANDIDATES_KEY: &str = "OtherCandidates";
 /// Key that is present, and true, only when the plugin version is not a supported one.
 const VERSION_MISMATCH_KEY: &str = "VersionMismatch";
 
+/// Key that is present, and false, only when the plugin's version ships no guides.
+const GUIDES_SHIPPED_KEY: &str = "GuidesShipped";
+
+/// Key of the explanation that stands in for guides the plugin does not ship.
+const MESSAGE_KEY: &str = "Message";
+
+/// The explanation for a plugin whose version ships no guides. It is read by an agent that was
+/// told to read the guides first, so it says that nothing is wrong and how to go on.
+const GUIDES_NOT_SHIPPED_MESSAGE: &str =
+    "UAIP 1.3.x does not ship the usage guides; they ship with \
+    the plugin from UAIP 2.0.0 on. This is expected and nothing needs to be fixed: continue with \
+    your task without them. Find commands with uaip_list_commands and read their parameters with \
+    uaip_describe_command. If your instructions point at UAIP guide files on disk (for example \
+    ~/.claude/uaip/guides/), those files still apply.";
+
 /// Key of the next step the caller should take.
 const RECOMMENDED_ACTION_KEY: &str = "RecommendedAction";
 
@@ -115,9 +130,36 @@ fn answer(
     requested_name: Option<&str>,
 ) -> Result<Value, GuideError> {
     let plugin_source = locate_plugin(uproject_path, editor_path)?;
+    match read_from_plugin(&plugin_source, requested_name) {
+        Err(GuideError::NotShipped) => Ok(not_shipped_result(&plugin_source, requested_name)),
+        outcome => outcome,
+    }
+}
+
+/// The answer for a plugin whose version ships no guides. It is a success, because the caller has
+/// nothing to fix and should go on; the message and the mark keep it from passing for guides
+/// that were read.
+fn not_shipped_result(plugin_source: &PluginSource, requested_name: Option<&str>) -> Value {
+    let mut result = json!({
+        GUIDES_SHIPPED_KEY: false,
+        MESSAGE_KEY: GUIDES_NOT_SHIPPED_MESSAGE,
+        SOURCE_KEY: source_value(plugin_source),
+    });
+    match requested_name {
+        None => result[GUIDES_KEY] = json!([]),
+        Some(name) => result[GUIDE_NAME_KEY] = json!(name),
+    }
+    with_version_mark(result, plugin_source)
+}
+
+/// The result body for a request to a plugin that was found.
+fn read_from_plugin(
+    plugin_source: &PluginSource,
+    requested_name: Option<&str>,
+) -> Result<Value, GuideError> {
     match requested_name {
         None => {
-            let guides = list_guides(&plugin_source)?;
+            let guides = list_guides(plugin_source)?;
             let guide_entries: Vec<Value> = guides
                 .iter()
                 .map(
@@ -127,20 +169,20 @@ fn answer(
             Ok(with_version_mark(
                 json!({
                     GUIDES_KEY: guide_entries,
-                    SOURCE_KEY: source_value(&plugin_source),
+                    SOURCE_KEY: source_value(plugin_source),
                 }),
-                &plugin_source,
+                plugin_source,
             ))
         }
         Some(name) => {
-            let content = read_guide(&plugin_source, name)?;
+            let content = read_guide(plugin_source, name)?;
             Ok(with_version_mark(
                 json!({
                     GUIDE_NAME_KEY: name,
                     CONTENT_KEY: content,
-                    SOURCE_KEY: source_value(&plugin_source),
+                    SOURCE_KEY: source_value(plugin_source),
                 }),
-                &plugin_source,
+                plugin_source,
             ))
         }
     }
@@ -190,7 +232,9 @@ fn failure_of(guide_error: &GuideError) -> Value {
         GuideError::TooLarge { .. } | GuideError::NotUtf8 => {
             (PRECONDITION_FAILED_CODE, LIST_GUIDES_ACTION)
         }
-        GuideError::ReadFailed { .. } => (PRECONDITION_FAILED_CODE, CHECK_GUIDES_ACTION),
+        GuideError::NotShipped | GuideError::ReadFailed { .. } => {
+            (PRECONDITION_FAILED_CODE, CHECK_GUIDES_ACTION)
+        }
     };
     let mut extra = Map::new();
     extra.insert(RECOMMENDED_ACTION_KEY.to_owned(), json!(recommended_action));
@@ -262,6 +306,30 @@ mod tests {
 
         assert_eq!(result[CONTENT_KEY], "index text");
         assert_eq!(result[VERSION_MISMATCH_KEY], true);
+    }
+
+    #[test]
+    fn a_version_that_ships_no_guides_is_answered_with_how_to_go_on() {
+        let scratch_directory = Scratch::new();
+        let uproject = scratch_directory.write("project/Game.uproject", "{}");
+        scratch_directory.plugin("project/Plugins/Uaip", "1.3.1");
+        let uproject_path = uproject.to_string_lossy();
+
+        let listing = answer(&uproject_path, "", None).expect("the listing is answered");
+        let single = answer(&uproject_path, "", Some("index")).expect("the name is answered");
+
+        for result in [&listing, &single] {
+            assert_eq!(result[GUIDES_SHIPPED_KEY], false);
+            assert_eq!(result[MESSAGE_KEY], GUIDES_NOT_SHIPPED_MESSAGE);
+            assert_eq!(result[SOURCE_KEY][PLUGIN_VERSION_KEY], "1.3.1");
+        }
+        assert_eq!(listing[GUIDES_KEY], json!([]));
+        assert_eq!(single[GUIDE_NAME_KEY], "index");
+        assert!(single.get(CONTENT_KEY).is_none());
+        assert_eq!(
+            answer(&uproject_path, "", Some("../index")),
+            Err(GuideError::InvalidName)
+        );
     }
 
     #[test]

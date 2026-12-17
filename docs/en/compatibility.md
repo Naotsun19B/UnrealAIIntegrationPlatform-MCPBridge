@@ -24,9 +24,9 @@ Which UAIP version each bridge works with, what is limited with UAIP 1.3.x, and 
 
 ### Usage guides
 
-`uaip_read_guide` returns the guides that ship inside the plugin, and UAIP 1.3.x does not ship them. With UAIP 1.3.x the tool therefore returns an error; the other tools are not affected.
+`uaip_read_guide` returns the guides that ship inside the plugin, and UAIP 1.3.x does not ship them. With UAIP 1.3.x the tool therefore returns no guide: the call succeeds, and the answer (`GuidesShipped: false` and a `Message`) tells the AI that this is expected and that it can go on without the guides. `2.0.0-rc.2` and earlier return an error instead. The other tools are not affected.
 
-The bridge tells the AI client to call `uaip_read_guide` first, and `install` tells you to switch to it. Neither applies to UAIP 1.3.x.
+`install` tells you to switch your AI instructions to `uaip_read_guide`. That does not apply to UAIP 1.3.x.
 
 Until UAIP 2.0.0, keep using the guides the Python bridge's installer deployed (for example `~/.claude/uaip/guides/`), and keep the lines that point to them in your AI instructions. This is one more reason to leave the Python bridge installed.
 

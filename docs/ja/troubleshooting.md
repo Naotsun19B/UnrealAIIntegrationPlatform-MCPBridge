@@ -15,7 +15,7 @@ Bridge 自体の問題を扱います。コマンドのエラーコードや動�
 | `install` / `repair` が終了コード 4 で止まる | 配置先の Bridge が起動している | AI クライアント（とメッセージが挙げたプロセス）を閉じてから、再実行 |
 | `PolicyViolation` が返る | Capability 未付与 / SafetyPolicy フラグ OFF | [Safety & Capabilities](https://github.com/Naotsun19B/UnrealAIIntegrationPlatform-Document/blob/master/docs/ja/safety.md) を参照 |
 | `CommandNotFound` | コマンド名の間違い | `uaip_list_commands(ProviderPrefix="UAIP.Core")` で確認 |
-| `uaip_get_editor_status` と `uaip_reload_config` 以外のツールがすべて `ConfigValidationError` を返す | `config.json` は存在するが使えない（JSON が壊れている・エンコーディングが不正・1 MiB のサイズ上限超過・不正な値）。誰も選んでいない既定値へ黙ってフォールバックせず、Bridge は fail-closed で動き、エディタを起動せずコマンドも転送しない | `uaip_get_editor_status` を呼んで `Config.Error` を読む（Bridge は正確なパスと理由を stderr にも出すので、MCP クライアントの **サーバーログ** にも出る）。`config.json` を直して `uaip_reload_config` を呼ぶ。ファイルが壊れているときは AI クライアントを閉じて `repair` を実行する |
+| `uaip_get_editor_status` と `uaip_reload_config` 以外のツールがすべて `ConfigValidationError` を返す | `config.json` は存在するが使えない（JSON が壊れている・エンコーディングが不正・1 MiB のサイズ上限超過・不正な値）。または、必須の `editor_path` / `uproject_path` が設定されていない。誰も選んでいない既定値へ黙ってフォールバックせず、Bridge は fail-closed で動き、エディタを起動せずコマンドも転送しない | `uaip_get_editor_status` を呼んで `Config.Error` を読む（Bridge は正確なパスと理由を stderr にも出すので、MCP クライアントの **サーバーログ** にも出る）。`config.json` を直して `uaip_reload_config` を呼ぶ。ファイルが壊れているときは AI クライアントを閉じて `repair` を実行する |
 
 より広範な診断は [トラブルシューティング](troubleshooting.md) を参照してください。
 
