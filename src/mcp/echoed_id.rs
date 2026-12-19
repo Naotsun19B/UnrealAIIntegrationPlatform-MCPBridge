@@ -165,7 +165,8 @@ mod tests {
 
     #[test]
     fn a_fraction_is_refused() {
-        for text in ["1.5", "-0.5", "0.1", "9007199254740990.5"] {
+        // A double holds no fraction from 2^52 up: such a literal is already an integer once parsed.
+        for text in ["1.5", "-0.5", "0.1", "900719925474098.5"] {
             assert!(!is_echoable_id(&parse(text).unwrap()), "{text}");
         }
     }
