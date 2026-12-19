@@ -2,6 +2,7 @@
 
 pub(crate) mod cancel;
 pub(crate) mod dispatch;
+pub(crate) mod echoed_id;
 pub(crate) mod framing;
 pub(crate) mod negotiate;
 pub(crate) mod progress;

@@ -9,6 +9,8 @@ use std::io::{self, BufRead};
 
 use serde_json::{json, Value};
 
+use super::echoed_id::is_echoable_id;
+
 /// JSON-RPC: the line is not valid JSON.
 pub(crate) const PARSE_ERROR: i64 = -32700;
 
@@ -23,6 +25,10 @@ pub(crate) const INVALID_PARAMS: i64 = -32602;
 
 /// The JSON-RPC version string every message carries.
 const JSONRPC_VERSION: &str = "2.0";
+
+/// The message answered for a request id that is not a bounded visible string or a safe integer.
+const INVALID_ID_MESSAGE: &str = "Invalid Request: id must be a string of at most 128 visible \
+characters or an integer within \u{b1}(2^53-1)";
 
 /// The field that names the JSON-RPC version.
 const JSONRPC_KEY: &str = "jsonrpc";
@@ -168,9 +174,10 @@ pub(crate) enum Frame {
     },
 }
 
-/// Whether the value may serve as a request id (a string or a number).
+/// Whether the value may serve as a request id: a visible string of bounded length, or an
+/// integer within the exactly representable range.
 fn is_valid_id(id: &Value) -> bool {
-    matches!(id, Value::String(_)) || matches!(id, Value::Number(_))
+    is_echoable_id(id)
 }
 
 /// Classify one input line.
@@ -229,7 +236,7 @@ pub(crate) fn classify(line: &[u8]) -> Frame {
         Some(_) => Frame::Reject {
             id: None,
             code: INVALID_REQUEST,
-            message: "Invalid Request: id must be a string or a number",
+            message: INVALID_ID_MESSAGE,
         },
     }
 }
@@ -309,6 +316,42 @@ mod tests {
         assert_eq!(
             events(b"12345\n", 5),
             vec![LineEvent::Line(b"12345".to_vec()), LineEvent::Eof]
+        );
+    }
+
+    #[test]
+    fn a_request_with_an_unechoable_id_is_refused_under_a_null_id() {
+        let oversized = format!(
+            r#"{{"jsonrpc":"2.0","id":"{}","method":"ping"}}"#,
+            "a".repeat(129)
+        );
+        for line in [
+            oversized.as_str(),
+            r#"{"jsonrpc":"2.0","id":9007199254740992,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":"a\u202eb","method":"ping"}"#,
+        ] {
+            assert_eq!(
+                classify(line.as_bytes()),
+                Frame::Reject {
+                    id: None,
+                    code: INVALID_REQUEST,
+                    message: INVALID_ID_MESSAGE
+                },
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_with_an_integral_float_id_is_accepted_as_written() {
+        assert_eq!(
+            classify(br#"{"jsonrpc":"2.0","id":1e3,"method":"ping"}"#),
+            Frame::Request {
+                id: json!(1e3),
+                method: "ping".to_owned(),
+                params: Value::Null
+            }
         );
     }
 
