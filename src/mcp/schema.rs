@@ -166,6 +166,19 @@ mod tests {
     }
 
     #[test]
+    fn list_commands_advertises_integer_paging_arguments() {
+        let tool_catalog = ToolCatalog::embedded();
+        let tool = tool_catalog.find("uaip_list_commands").unwrap();
+        let listing = tool.to_listing();
+        let properties = &listing["inputSchema"]["properties"];
+
+        assert_eq!(tool.handled_by, HandledBy::Editor);
+        for name in ["Offset", "MaxResults", "Limit"] {
+            assert_eq!(properties[name]["type"], "integer", "{name}");
+        }
+    }
+
+    #[test]
     fn find_is_exact() {
         let tool_catalog = ToolCatalog::embedded();
         assert!(tool_catalog.find("uaip_execute").is_some());

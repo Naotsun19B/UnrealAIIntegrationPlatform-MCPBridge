@@ -69,9 +69,17 @@
             "type": "string",
             "description": "Selects what the response body lists. One of: Commands, Providers. Case-insensitive. Defaults to Commands, which returns the matched commands themselves. Providers instead returns one entry per provider owning at least one matched command, sorted by Name ascending, each carrying CommandCount (currently visible) and HiddenCommandCount (withheld as unavailable); reach for it first when you do not yet know which ProviderPrefix to filter on. Note the unit change: in Providers mode TotalResultCount and ReturnedCount count providers, while HiddenCount, HiddenCapabilities, HiddenReasons and HiddenAdditionalReasons keep counting commands."
           },
+          "Offset": {
+            "type": "integer",
+            "description": "Skip this many visible entries. Use NextOffset to continue."
+          },
+          "MaxResults": {
+            "type": "integer",
+            "description": "Maximum page length (1 to 1000). Mutually exclusive with Limit."
+          },
           "Limit": {
             "type": "integer",
-            "description": "Maximum number of entries to place in the response body. Must be an integer between 1 and 1000; when omitted, every matched entry is returned. It caps entries of whatever ResultMode selects, so commands in Commands mode and providers in Providers mode. TotalResultCount (matched entries before this cap), ReturnedCount (entries actually returned) and Truncated (whether this cap dropped any) are reported whether or not Limit is given. Entries dropped by this cap are not hidden commands: HiddenCount ignores Limit entirely, so on a truncated Providers response the returned HiddenCommandCount values sum to less than HiddenCount."
+            "description": "Maximum number of entries to place in the response body. Must be an integer between 1 and 1000. Mutually exclusive with MaxResults. It caps entries of whatever ResultMode selects, so commands in Commands mode and providers in Providers mode. TotalResultCount (matched entries before this cap), ReturnedCount (entries actually returned) and Truncated (whether this cap dropped any) are reported whether or not Limit is given. Entries dropped by this cap are not hidden commands: HiddenCount ignores Limit entirely, so on a truncated Providers response the returned HiddenCommandCount values sum to less than HiddenCount."
           },
           "IncludeDescription": {
             "type": "boolean",
