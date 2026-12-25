@@ -110,6 +110,10 @@ class FakeUeServer:
         # How an accepted RestartEditor attempt ends: RESTART_OUTCOME_PENDING or RESTART_OUTCOME_DECLINED.
         self.restart_outcome = RESTART_OUTCOME_PENDING
 
+        # ErrorCode GetRestartStatus fails with for the attempt the fake handed out; None reports the attempt as
+        # restart_outcome says.
+        self.restart_status_error_code: str | None = None
+
         # Text of the ErrorMessage the editor refuses ShutdownEditor with; None lets the command fall through to
         # the unknown-command answer.
         self.shutdown_refusal_message: str | None = None
@@ -412,6 +416,14 @@ class FakeUeServer:
         attempt_id = (params.get("AttemptId") if isinstance(params, dict) else None)
         if attempt_id != FAKE_RESTART_ATTEMPT_ID:
             return {"Success": False, "ErrorCode": "NotFound", "ErrorMessage": "The attempt is not known."}
+
+        # A failed query is still an HTTP 200 whose body carries the ErrorCode, as the editor answers it.
+        if self.restart_status_error_code is not None:
+            return {
+                "Success": False,
+                "ErrorCode": self.restart_status_error_code,
+                "ErrorMessage": "The fake editor fails the status query.",
+            }
 
         result: dict[str, Any] = {"AttemptId": FAKE_RESTART_ATTEMPT_ID, "ProcessId": FAKE_PROCESS_ID}
         if self.restart_outcome == RESTART_OUTCOME_DECLINED:

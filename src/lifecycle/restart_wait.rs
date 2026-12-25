@@ -60,6 +60,27 @@ const ERROR_CAPABILITY_NOT_AVAILABLE: &str = "CapabilityNotAvailable";
 /// Error code of a request for a command the editor does not have.
 const ERROR_COMMAND_NOT_FOUND: &str = "CommandNotFound";
 
+/// Error code of a request the editor cannot serve in this environment or edition.
+const ERROR_ABILITY_UNAVAILABLE: &str = "AbilityUnavailable";
+
+/// Error code of a request for an operation the target does not support.
+const ERROR_UNSUPPORTED_OPERATION: &str = "UnsupportedOperation";
+
+/// Error code of a request whose arguments are invalid.
+const ERROR_INVALID_PARAMS: &str = "InvalidParams";
+
+/// Error code of a request the current state forbids.
+const ERROR_NOT_ALLOWED: &str = "NotAllowed";
+
+/// Error code of a request that collides with something that exists.
+const ERROR_CONFLICT: &str = "Conflict";
+
+/// Error code of a failure inside the editor's plugin.
+const ERROR_INTERNAL_ERROR: &str = "InternalError";
+
+/// Error code of a request without valid credentials.
+const ERROR_UNAUTHENTICATED: &str = "Unauthenticated";
+
 /// A record that the editor is about to replace itself (a restart the editor does on its
 /// own), so that the port going down is not read as a crash.
 #[derive(Debug, Default)]
@@ -264,7 +285,7 @@ pub(crate) enum QueryKind {
     /// The query failed in a way that says nothing about the restart; ask again.
     Transient,
 
-    /// The query cannot be made at all (denied, or the command does not exist).
+    /// Asking again cannot succeed (denied, refused as it is, or the command does not exist).
     Unavailable,
 }
 
@@ -349,11 +370,24 @@ pub(crate) fn read_restart_query(payload: Option<&Value>) -> RestartQuery {
             process_id,
             ..RestartQuery::bare(QueryKind::NotFound)
         },
-        Some(ERROR_POLICY_VIOLATION | ERROR_CAPABILITY_NOT_AVAILABLE | ERROR_COMMAND_NOT_FOUND) => {
-            RestartQuery::bare(QueryKind::Unavailable)
-        }
+        // Codes that say the same request is not to be sent again.
+        Some(
+            ERROR_POLICY_VIOLATION
+            | ERROR_CAPABILITY_NOT_AVAILABLE
+            | ERROR_COMMAND_NOT_FOUND
+            | ERROR_ABILITY_UNAVAILABLE
+            | ERROR_UNSUPPORTED_OPERATION
+            | ERROR_INVALID_PARAMS
+            | ERROR_NOT_ALLOWED
+            | ERROR_CONFLICT
+            | ERROR_INTERNAL_ERROR
+            | ERROR_UNAUTHENTICATED,
+        ) => RestartQuery::bare(QueryKind::Unavailable),
         // TooManyRequests and any other failure that does not say what became of the attempt:
-        // ask again until the wait runs out.
+        // ask again until the wait runs out. Timeout belongs here too, although callers do not
+        // generally resend after it: this query only reads the state, so sending it again has no
+        // side effect, and an editor that is closing may time out before its successor can be
+        // confirmed.
         _ => RestartQuery::transient(),
     }
 }
@@ -428,11 +462,30 @@ mod tests {
             read_restart_query(Some(&json!({"Success": false, "ErrorCode": code}))).kind
         };
         assert_eq!(kind("NotFound"), QueryKind::NotFound);
-        assert_eq!(kind("PolicyViolation"), QueryKind::Unavailable);
-        assert_eq!(kind("CapabilityNotAvailable"), QueryKind::Unavailable);
-        assert_eq!(kind("CommandNotFound"), QueryKind::Unavailable);
-        assert_eq!(kind("TooManyRequests"), QueryKind::Transient);
-        assert_eq!(kind("Whatever"), QueryKind::Transient);
+        for code in [
+            "CommandNotFound",
+            "InvalidParams",
+            "Unauthenticated",
+            "CapabilityNotAvailable",
+            "PolicyViolation",
+            "AbilityUnavailable",
+            "UnsupportedOperation",
+            "NotAllowed",
+            "Conflict",
+            "InternalError",
+        ] {
+            assert_eq!(kind(code), QueryKind::Unavailable, "{code}");
+        }
+        for code in [
+            "PreconditionFailed",
+            "TooManyRequests",
+            "ExecutionFailed",
+            "Timeout",
+            "ModalDialogPending",
+            "Whatever",
+        ] {
+            assert_eq!(kind(code), QueryKind::Transient, "{code}");
+        }
         assert_eq!(read_restart_query(None).kind, QueryKind::Transient);
     }
 

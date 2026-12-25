@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from harness.bridge_process import BridgeProcess
+from harness.bridge_target import KIND_RUST, BridgeTarget
 from harness.fake_ue_server import FakeUeServer
 from harness.project_fixture import TEST_SECRET, find_free_port, make_project, write_instance_secret
 
@@ -245,6 +246,7 @@ def _own_log_files(test_directory: Path, process_id: int) -> list[Path]:
 )
 def test_a_reload_does_not_loosen_the_pinned_keys(
     attached_bridge: AttachedBridgeFactory,
+    bridge_target: BridgeTarget,
     tmp_path: Path,
     start_config: dict[str, object],
     is_launch_command_pinned_off: bool,
@@ -268,6 +270,9 @@ def test_a_reload_does_not_loosen_the_pinned_keys(
         key for key in _LOOSENED_KEYS if (is_started_damaged or start_config.get(key) is not True)
     ]
     engine_marker = (_FIXED_AT_START_TEXT if is_launch_command_pinned_off else _ENGINE_REFUSAL_TEXT)
+    # The two bridges word the ini override alike but code it differently (difference X-23).
+    is_rust_bridge = (bridge_target.kind == KIND_RUST)
+    ini_error_code = ("PolicyViolation" if is_rust_bridge else "InvalidParams")
 
     # Each round takes the new file in, names the keys it put back, and still refuses every loosened-only call.
     for round_index in range(2):
@@ -284,12 +289,10 @@ def test_a_reload_does_not_loosen_the_pinned_keys(
             _FIXED_AT_START_TEXT,
             "a project switch",
         )
-        _assert_refused(
-            bridge.call_tool("uaip_reload_config", {"EditorExtraArgs": [_INI_OVERRIDE_ARGUMENT]}),
-            "InvalidParams",
-            _INI_REFUSAL_TEXT,
-            "a UAIP ini override",
-        )
+        ini_refusal = bridge.call_tool("uaip_reload_config", {"EditorExtraArgs": [_INI_OVERRIDE_ARGUMENT]})
+        _assert_refused(ini_refusal, ini_error_code, _INI_REFUSAL_TEXT, "a UAIP ini override")
+        if is_rust_bridge:
+            assert ini_refusal["Result"]["DeclineReason"] == "UaipIniOverride", ini_refusal
         _assert_refused(
             bridge.call_tool("uaip_reload_config", {"EditorExtraArgs": [_ENGINE_COMMAND_ARGUMENT]}),
             "PolicyViolation",

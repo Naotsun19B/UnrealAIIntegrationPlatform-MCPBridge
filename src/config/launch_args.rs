@@ -128,9 +128,9 @@ pub(crate) enum LaunchArgumentRefusal {
 }
 
 impl LaunchArgumentRefusal {
-    /// The name the shared case table uses for the category.
-    #[cfg(test)]
-    fn name(self) -> &'static str {
+    /// The name the shared case table uses for the category. A refused reload answers it as
+    /// its decline reason.
+    pub(crate) fn name(self) -> &'static str {
         match self {
             LaunchArgumentRefusal::SafetyPolicyFlag => "SafetyPolicyFlag",
             LaunchArgumentRefusal::UaipFlag => "UaipFlag",
@@ -196,9 +196,9 @@ impl EngineCommandCategory {
         EngineCommandCategory::ExternalCommandEndpoint,
     ];
 
-    /// The name the shared case table uses for the category.
-    #[cfg(test)]
-    fn name(self) -> &'static str {
+    /// The name the shared case table uses for the category. A refused reload answers it as
+    /// its decline reason.
+    pub(crate) fn name(self) -> &'static str {
         match self {
             EngineCommandCategory::ConsoleCommandExecution => "ConsoleCommandExecution",
             EngineCommandCategory::CommandletLaunch => "CommandletLaunch",
@@ -401,20 +401,25 @@ pub(crate) fn classify_agent_launch_argument(
     })
 }
 
-/// Return why the argument must not be passed to the editor's launch, or `None` when it
-/// may. The reason is a clause that follows a subject ("element 2 was refused: it sets ...").
+/// Return the category and the reason for refusing to pass the argument to the editor's
+/// launch, or `None` when it may be passed. The reason is a clause that follows a subject
+/// ("element 2 was refused: it sets ...").
 pub(crate) fn find_agent_launch_argument_refusal(
     argument: &str,
     should_refuse_uaip_ini_override: bool,
     should_refuse_config_redirect: bool,
-) -> Option<String> {
+) -> Option<(LaunchArgumentRefusal, String)> {
     let finding = classify_agent_launch_argument(
         argument,
         should_refuse_uaip_ini_override,
         should_refuse_config_redirect,
     )?;
+    Some((finding.category, describe_launch_argument_finding(finding)))
+}
 
-    let reason = match finding.category {
+/// The fixed reason of a finding, as a clause that follows a subject.
+fn describe_launch_argument_finding(finding: LaunchArgumentFinding) -> String {
+    match finding.category {
         LaunchArgumentRefusal::SafetyPolicyFlag => SAFETY_POLICY_FLAG_REASON.to_owned(),
         LaunchArgumentRefusal::UaipFlag => if finding.is_at_token_start {
             BRIDGE_MANAGED_FLAG_REASON
@@ -435,8 +440,7 @@ the arguments directly in EditorExtraArguments and the settings in the project's
                 )
             }
         }
-    };
-    Some(reason)
+    }
 }
 
 /// Return every engine-command category the argument matches, in reporting order, without
@@ -529,6 +533,20 @@ pub(crate) struct ReloadOnlyRefusal {
 
     /// The fixed reason for `engine_commands`, or `None` when it is empty.
     pub(crate) engine_command_reason: Option<String>,
+}
+
+impl ReloadOnlyRefusal {
+    /// The name of the category that refused the element: the file-reading switch when the
+    /// element carries one, otherwise its first engine-command category.
+    pub(crate) fn category_name(&self) -> &'static str {
+        if self.config_redirect_reason.is_some() {
+            return LaunchArgumentRefusal::ConfigRedirect.name();
+        }
+        self.engine_commands
+            .first()
+            .expect("an element is refused only for a file-reading switch or an engine command")
+            .name()
+    }
 }
 
 /// The result of `find_reload_only_refusals`.
@@ -638,6 +656,8 @@ pub(crate) enum LaunchArgumentError {
     Refused {
         /// Position of the element.
         index: usize,
+        /// The rule that matched.
+        category: LaunchArgumentRefusal,
         /// The fixed reason.
         reason: String,
     },
@@ -660,7 +680,7 @@ impl fmt::Display for LaunchArgumentError {
                 "element {index} contains a control character, which cannot be passed on the \
 editor's command line intact"
             ),
-            LaunchArgumentError::Refused { index, reason } => {
+            LaunchArgumentError::Refused { index, reason, .. } => {
                 write!(formatter, "element {index} was refused: {reason}")
             }
             LaunchArgumentError::RepeatsBridgeFlag { index, reason } => write!(
@@ -776,12 +796,16 @@ pub(crate) fn validate_editor_extra_arguments(
             return Err(LaunchArgumentError::ControlCharacter { index });
         }
 
-        if let Some(reason) = find_agent_launch_argument_refusal(
+        if let Some(finding) = classify_agent_launch_argument(
             argument,
             should_refuse_uaip_ini_override,
             should_refuse_config_redirect,
         ) {
-            return Err(LaunchArgumentError::Refused { index, reason });
+            return Err(LaunchArgumentError::Refused {
+                index,
+                category: finding.category,
+                reason: describe_launch_argument_finding(finding),
+            });
         }
 
         let characters: Vec<char> = argument.chars().collect();
@@ -940,8 +964,9 @@ mod tests {
     #[test]
     fn a_refusal_reason_never_carries_the_argument_text() {
         let secret = "-Foo=-uaip-hunter2secret";
-        let reason = find_agent_launch_argument_refusal(secret, true, true)
+        let (category, reason) = find_agent_launch_argument_refusal(secret, true, true)
             .expect("the argument carries a UAIP flag");
+        assert_eq!(category, LaunchArgumentRefusal::UaipFlag);
         assert!(!reason.contains("hunter2secret"));
     }
 

@@ -17,7 +17,8 @@ use serde_json::{json, Map, Value};
 
 use crate::config::launch_args::{
     find_agent_launch_argument_refusal, find_reload_only_refusals, is_uaip_ini_override_argument,
-    validate_editor_extra_arguments, ReloadOnlyRefusal,
+    validate_editor_extra_arguments, EngineCommandCategory, LaunchArgumentError,
+    LaunchArgumentRefusal, ReloadOnlyRefusal,
 };
 use crate::config::load::{
     config_keys, load_config_from_process_environment, Config, ConfigErrorKind,
@@ -34,10 +35,11 @@ use crate::log::untrusted::describe_untrusted_text;
 use crate::tools::credentials::next_credentials;
 use crate::tools::envelope::{
     bridge_failure, bridge_failure_with, bridge_success, read_uaip_payload, CONTENT_KEY,
-    ERROR_CODE_KEY, ERROR_MESSAGE_KEY, IS_ERROR_KEY, RESULT_KEY, SUCCESS_KEY,
+    ERROR_CODE_KEY, ERROR_MESSAGE_KEY, INTERNAL_ERROR_CODE, IS_ERROR_KEY, RESULT_KEY, SUCCESS_KEY,
 };
 use crate::tools::errors::{
-    lifecycle_stopped_failure, CONFIG_VALIDATION_ERROR_CODE, TOO_MANY_REQUESTS_CODE,
+    lifecycle_stopped_failure, CONFIG_VALIDATION_ERROR_CODE, NOT_ALLOWED_CODE,
+    TOO_MANY_REQUESTS_CODE,
 };
 use crate::tools::execute::is_modal_dialog_refusal;
 use crate::tools::get_editor_status::redact_arguments;
@@ -55,10 +57,8 @@ const INVALID_PARAMS_CODE: &str = "InvalidParams";
 /// Error code of a request a policy forbids.
 const POLICY_VIOLATION_CODE: &str = "PolicyViolation";
 
-/// Error code of a request the current state of the editor or the bridge cannot serve.
-const PRECONDITION_FAILED_CODE: &str = "PreconditionFailed";
-
-/// Key of the reason a reload was declined while an editor launch is going on.
+/// Key of the reason a reload was declined: the state of an editor launch, or the category
+/// of the argument screening that refused.
 const DECLINE_REASON_KEY: &str = "DeclineReason";
 
 /// Request and answer key of the editor path.
@@ -784,52 +784,84 @@ fn is_engine_whitespace(character: char) -> bool {
     )
 }
 
-/// The code and the reason for a project path that could smuggle an argument onto the
-/// editor's command line, or `None`. The reason never contains the path.
-fn find_uproject_path_launch_refusal(path: &str) -> Option<(&'static str, &'static str)> {
+/// Why a project path that could smuggle an argument onto the editor's command line is
+/// refused.
+struct ProjectPathLaunchRefusal {
+    /// The error code of the answer.
+    code: &'static str,
+
+    /// The screening category answered as the decline reason, or `None` when no category
+    /// names the rule.
+    category_name: Option<&'static str>,
+
+    /// The fixed reason. It never contains the path.
+    reason: &'static str,
+}
+
+/// The refusal of a project path that could smuggle an argument onto the editor's command
+/// line, or `None`.
+fn find_uproject_path_launch_refusal(path: &str) -> Option<ProjectPathLaunchRefusal> {
     if path.contains('"') {
-        return Some((
-            INVALID_PARAMS_CODE,
-            "it contains a double quote, which a Windows path cannot hold",
-        ));
+        return Some(ProjectPathLaunchRefusal {
+            code: INVALID_PARAMS_CODE,
+            category_name: None,
+            reason: "it contains a double quote, which a Windows path cannot hold",
+        });
     }
     let characters: Vec<char> = path.chars().collect();
     let has_switch_after_whitespace = characters
         .windows(2)
         .any(|pair| is_engine_whitespace(pair[0]) && (pair[1] == '-' || pair[1] == '/'));
     if has_switch_after_whitespace {
-        return Some((
-            POLICY_VIOLATION_CODE,
-            "a whitespace character is followed by \"-\" or \"/\", which the engine can read as a \
-                switch inside the path",
-        ));
+        return Some(ProjectPathLaunchRefusal {
+            code: POLICY_VIOLATION_CODE,
+            category_name: None,
+            reason: "a whitespace character is followed by \"-\" or \"/\", which the engine can \
+                read as a switch inside the path",
+        });
     }
     let mut pieces = path.split(is_engine_whitespace);
     pieces.next();
     if pieces.any(|word| word.to_lowercase().ends_with("commandlet")) {
-        return Some((
-            POLICY_VIOLATION_CODE,
-            "a word after the first whitespace ends with Commandlet, which the engine can read as \
-                the name of a commandlet to run",
-        ));
+        return Some(ProjectPathLaunchRefusal {
+            code: POLICY_VIOLATION_CODE,
+            category_name: Some(EngineCommandCategory::CommandletLaunch.name()),
+            reason: "a word after the first whitespace ends with Commandlet, which the engine can \
+                read as the name of a commandlet to run",
+        });
     }
     None
 }
 
+/// Why a reload's project path did not pass the screening an extra argument gets.
+struct ProjectPathScreeningRefusal {
+    /// The screening rule that matched, or `None` when the value itself is malformed.
+    category: Option<LaunchArgumentRefusal>,
+
+    /// The fixed reason. It never contains the path.
+    reason: String,
+}
+
 /// Why a reload's project path must not reach the editor's command line, or `None`. The path
 /// gets the screening an extra argument gets, with the file-reading switches always refused.
-fn find_uproject_path_refusal_reason(
+fn find_uproject_path_screening_refusal(
     path: &str,
     should_refuse_uaip_ini_override: bool,
-) -> Option<String> {
+) -> Option<ProjectPathScreeningRefusal> {
     if path.chars().any(char::is_control) {
-        return Some(
-            "it contains a control character, which cannot be passed on the editor's command line \
-                intact"
+        return Some(ProjectPathScreeningRefusal {
+            category: None,
+            reason: "it contains a control character, which cannot be passed on the editor's \
+                command line intact"
                 .to_owned(),
-        );
+        });
     }
-    find_agent_launch_argument_refusal(path, should_refuse_uaip_ini_override, true)
+    find_agent_launch_argument_refusal(path, should_refuse_uaip_ini_override, true).map(
+        |(category, reason)| ProjectPathScreeningRefusal {
+            category: Some(category),
+            reason,
+        },
+    )
 }
 
 /// The one sentence that names every element the reload-only screening refused, and why. It
@@ -869,38 +901,62 @@ fn build_project_switch_refusal(current_uproject_path: &str) -> String {
 
 // ----- the answers ----------------------------------------------------------------------
 
-/// The refusal text of an assessment that stops the reload, or `None` for one that proceeds or
-/// that is answered with the editor's own answer.
-fn refusal_message(reload_assessment: ConfigReloadAssessment) -> Option<String> {
-    let text = match reload_assessment {
-        ConfigReloadAssessment::NotOwnedResponsive => format!(
-            "{REFUSAL_OPENER} The running editor was not launched by this bridge, so a \
-                configuration change does not stop it. {MANUAL_SHUTDOWN_ADVICE}"
+/// The error code and the text of the refusal of an assessment that stops the reload, or
+/// `None` for one that proceeds or that is answered with the editor's own answer. A state the
+/// caller has to change is `NotAllowed`; one that passes by itself is `TooManyRequests`.
+fn describe_assessment_refusal(
+    reload_assessment: ConfigReloadAssessment,
+) -> Option<(&'static str, String)> {
+    let refusal = match reload_assessment {
+        ConfigReloadAssessment::NotOwnedResponsive => (
+            NOT_ALLOWED_CODE,
+            format!(
+                "{REFUSAL_OPENER} The running editor was not launched by this bridge, so a \
+                    configuration change does not stop it. {MANUAL_SHUTDOWN_ADVICE}"
+            ),
         ),
-        ConfigReloadAssessment::NotOwnedUnresponsive => format!(
-            "{REFUSAL_OPENER} The editor is not answering and was not launched by this bridge, so \
-                this bridge cannot stop it. Once whoever owns it has closed it and the port is \
-                free, call uaip_reload_config again. Calling it again before that returns the same \
-                refusal."
+        ConfigReloadAssessment::NotOwnedUnresponsive => (
+            NOT_ALLOWED_CODE,
+            format!(
+                "{REFUSAL_OPENER} The editor is not answering and was not launched by this \
+                    bridge, so this bridge cannot stop it. Once whoever owns it has closed it and \
+                    the port is free, call uaip_reload_config again. Calling it again before that \
+                    returns the same refusal."
+            ),
         ),
-        ConfigReloadAssessment::UntrackedListener => format!(
-            "{REFUSAL_OPENER} Something answers on the port of the current configuration, but this \
-                bridge is not connected to it. uaip_get_editor_status shows what the bridge knows. \
-                {MANUAL_SHUTDOWN_ADVICE}"
+        ConfigReloadAssessment::UntrackedListener => (
+            NOT_ALLOWED_CODE,
+            format!(
+                "{REFUSAL_OPENER} Something answers on the port of the current configuration, but \
+                    this bridge is not connected to it. uaip_get_editor_status shows what the \
+                    bridge knows. {MANUAL_SHUTDOWN_ADVICE}"
+            ),
         ),
-        ConfigReloadAssessment::SelfRestartPending => format!(
-            "{REFUSAL_OPENER} The editor is in the middle of a restart and its successor has not \
-                been confirmed yet. The next command checks for the successor. Retry after a \
-                command has reached the restarted editor."
+        // A restart is under way and has a deadline, so the same request passes later.
+        ConfigReloadAssessment::SelfRestartPending => (
+            TOO_MANY_REQUESTS_CODE,
+            format!(
+                "{REFUSAL_OPENER} The editor is in the middle of a restart and its successor has \
+                    not been confirmed yet. The next command checks for the successor. Retry after \
+                    a command has reached the restarted editor."
+            ),
         ),
-        ConfigReloadAssessment::PeerReplacementUnverified => format!(
-            "{REFUSAL_OPENER} The process behind the editor port was reported as replaced and has \
-                not been verified yet. The next command verifies it. Retry after a command has \
-                reached the editor."
+        // Waiting alone does not clear this: another command has to verify the process first.
+        ConfigReloadAssessment::PeerReplacementUnverified => (
+            NOT_ALLOWED_CODE,
+            format!(
+                "{REFUSAL_OPENER} The process behind the editor port was reported as replaced and \
+                    has not been verified yet. The next command verifies it. Retry after a command \
+                    has reached the editor."
+            ),
         ),
-        _ => return None,
+        ConfigReloadAssessment::GuestDetached
+        | ConfigReloadAssessment::GuestConfigOnly
+        | ConfigReloadAssessment::EditorStopped
+        | ConfigReloadAssessment::EditorRefused
+        | ConfigReloadAssessment::NothingToStop => return None,
     };
-    Some(text)
+    Some(refusal)
 }
 
 /// The answer for an assessment that stopped the reload. `editor_reply` is the editor's own
@@ -912,9 +968,11 @@ fn build_reload_refusal(
     if reload_assessment == ConfigReloadAssessment::EditorRefused {
         return editor_refusal_result(editor_reply);
     }
-    match refusal_message(reload_assessment) {
-        Some(text) => bridge_failure(PRECONDITION_FAILED_CODE, &text),
-        None => bridge_failure(PRECONDITION_FAILED_CODE, REFUSAL_OPENER),
+    match describe_assessment_refusal(reload_assessment) {
+        Some((code, text)) => bridge_failure(code, &text),
+        // Only an assessment that lets the reload proceed has no refusal, and the caller does
+        // not ask for one then.
+        None => bridge_failure(INTERNAL_ERROR_CODE, REFUSAL_OPENER),
     }
 }
 
@@ -1248,6 +1306,24 @@ fn reject_as_invalid(code: &str, text: &str, refusal_source: RefusalSource) -> V
     bridge_failure(code, &format!("{text} {UNCHANGED_TRAILER}"))
 }
 
+/// A refusal by the argument screening, which is a policy of the bridge: recorded as
+/// `recorded_text`, answered with `answered_text` and the refusing category in
+/// `Result.DeclineReason`.
+fn refuse_by_screening(
+    recorded_text: &str,
+    answered_text: &str,
+    category_name: &str,
+    refusal_source: RefusalSource,
+) -> Value {
+    record_refusal(recorded_text, refusal_source);
+    let mut extra = Map::new();
+    extra.insert(
+        RESULT_KEY.to_owned(),
+        json!({ (DECLINE_REASON_KEY): category_name }),
+    );
+    bridge_failure_with(POLICY_VIOLATION_CODE, answered_text, extra)
+}
+
 /// Whether a project switch may go on: the project lock is kept while a process this bridge
 /// launched (or took over from an earlier bridge's record) may still run. A record read from
 /// another bridge that holds the lock does not count.
@@ -1316,7 +1392,7 @@ async fn reload(
     // that was replaced may judge it differently once it runs.
     if shared_state.exe.is_replaced() {
         return refuse_without_changes(
-            PRECONDITION_FAILED_CODE,
+            NOT_ALLOWED_CODE,
             EXECUTABLE_REPLACED_REFUSAL,
             RefusalSource::BridgeFiles,
         );
@@ -1367,15 +1443,24 @@ async fn reload(
         &new_config.editor_path,
     );
     if has_override_uproject_path {
-        if let Some(reason) = find_uproject_path_refusal_reason(
+        if let Some(screening_refusal) = find_uproject_path_screening_refusal(
             override_uproject_path,
             !pinned.is_reload_uaip_ini_override_allowed,
         ) {
             let message = append_config_file_state_to_refusal(
-                &format!("UProjectPath was refused: {reason}."),
+                &format!("UProjectPath was refused: {}.", screening_refusal.reason),
                 &file_state,
                 false,
             );
+            // A screening rule is a policy. A malformed value is only invalid input.
+            if let Some(category) = screening_refusal.category {
+                return refuse_by_screening(
+                    &message,
+                    &format!("{message} {UNCHANGED_TRAILER}"),
+                    category.name(),
+                    state_source,
+                );
+            }
             return reject_as_invalid(INVALID_PARAMS_CODE, &message, state_source);
         }
         new_config.uproject_path = override_uproject_path.to_owned();
@@ -1395,6 +1480,16 @@ async fn reload(
                     &file_state,
                     false,
                 );
+                // A screening rule is a policy. A malformed value, or a repeated flag the
+                // bridge passes itself, is only invalid input.
+                if let LaunchArgumentError::Refused { category, .. } = validation_error {
+                    return refuse_by_screening(
+                        &message,
+                        &format!("{message} {UNCHANGED_TRAILER}"),
+                        category.name(),
+                        state_source,
+                    );
+                }
                 return reject_as_invalid(INVALID_PARAMS_CODE, &message, state_source);
             }
             if pinned.is_reload_uaip_ini_override_allowed
@@ -1458,14 +1553,16 @@ async fn reload(
             &current.editor_extra_arguments,
             pinned.is_reload_engine_command_arguments_allowed,
         );
-        if !screening.refusals.is_empty() {
+        if let Some(first_refusal) = screening.refusals.first() {
             let text = format!(
                 "{REFUSAL_OPENER} {}",
                 build_reload_only_refusal_text(&screening.refusals)
             );
-            return refuse_without_changes(
-                POLICY_VIOLATION_CODE,
-                &append_config_file_state_to_refusal(&text, &file_state, false),
+            let message = append_config_file_state_to_refusal(&text, &file_state, false);
+            return refuse_by_screening(
+                &message,
+                &message,
+                first_refusal.category_name(),
                 state_source,
             );
         }
@@ -1477,13 +1574,16 @@ async fn reload(
     if has_override_uproject_path
         && !is_same_project_path(override_uproject_path, &current.uproject_path)
     {
-        if let Some((code, reason)) = find_uproject_path_launch_refusal(override_uproject_path) {
-            let text = format!("{REFUSAL_OPENER} UProjectPath was refused: {reason}.");
-            return refuse_without_changes(
-                code,
-                &append_config_file_state_to_refusal(&text, &file_state, false),
-                state_source,
+        if let Some(launch_refusal) = find_uproject_path_launch_refusal(override_uproject_path) {
+            let text = format!(
+                "{REFUSAL_OPENER} UProjectPath was refused: {}.",
+                launch_refusal.reason
             );
+            let message = append_config_file_state_to_refusal(&text, &file_state, false);
+            if let Some(category_name) = launch_refusal.category_name {
+                return refuse_by_screening(&message, &message, category_name, state_source);
+            }
+            return refuse_without_changes(launch_refusal.code, &message, state_source);
         }
     }
 
@@ -1669,13 +1769,74 @@ async fn reload(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
-    use crate::lifecycle::actor::SurvivorStatus;
+    use crate::config::pinned::StartupSettings;
+    use crate::lifecycle::actor::{LifecycleActor, SurvivorStatus};
     use crate::lifecycle::state::{EditorState, Ownership};
+    use crate::tools::executable::ExeFingerprint;
 
     /// A reply of the editor whose single text content is `payload`.
     fn reply_with(payload: &Value) -> Value {
         json!({"result": {"content": [{"type": "text", "text": payload.to_string()}]}})
+    }
+
+    /// Held by the tests that write or read the records of the latest reload, which are shared
+    /// by the whole process.
+    static RECORDS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// An extra argument value that no answer may repeat.
+    const ARGUMENT_VALUE: &str = "screened-argument-value";
+
+    /// A bridge that allows a reload to change the launch command and the project, so that the
+    /// screening of the arguments is what decides.
+    fn reloadable_bridge() -> Shared {
+        let mut current_config = base_config();
+        current_config.is_reload_launch_command_allowed = true;
+        current_config.is_reload_project_switch_allowed = true;
+        let (_actor, lifecycle) = LifecycleActor::new(current_config.clone());
+        let startup = StartupSettings::capture(Some(&current_config), &|_: &str| None);
+        Shared::new(
+            lifecycle,
+            current_config,
+            None,
+            startup,
+            PathBuf::from("no-such-config-file.json"),
+        )
+    }
+
+    /// The payload answered to a reload that carries `extra_arguments`.
+    fn reload_with_arguments(shared_state: &Shared, extra_arguments: &[&str]) -> Value {
+        let requested_overrides = Overrides {
+            editor_extra_arguments: Some(
+                extra_arguments
+                    .iter()
+                    .map(|extra_argument| (*extra_argument).to_owned())
+                    .collect(),
+            ),
+            ..Overrides::default()
+        };
+        reload_with_overrides(shared_state, requested_overrides)
+    }
+
+    /// The payload answered to a reload that carries `uproject_path`.
+    fn reload_with_uproject_path(shared_state: &Shared, uproject_path: &str) -> Value {
+        let requested_overrides = Overrides {
+            uproject_path: Some(uproject_path.to_owned()),
+            ..Overrides::default()
+        };
+        reload_with_overrides(shared_state, requested_overrides)
+    }
+
+    /// The payload answered to a reload that carries `requested_overrides`.
+    fn reload_with_overrides(shared_state: &Shared, requested_overrides: Overrides) -> Value {
+        let answer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime is built")
+            .block_on(reload(shared_state, requested_overrides, true));
+        read_uaip_payload(&json!({"result": answer})).expect("payload")
     }
 
     /// A file state that differs from nothing.
@@ -1988,28 +2149,29 @@ mod tests {
 
     #[test]
     fn a_project_path_is_screened_before_it_reaches_the_command_line() {
+        let control_refusal =
+            find_uproject_path_screening_refusal("D:\\P\\a\nb.uproject", true).expect("refused");
+        assert!(control_refusal.category.is_none());
         assert_eq!(
-            find_uproject_path_refusal_reason("D:\\P\\a\nb.uproject", true).as_deref(),
-            Some(
-                "it contains a control character, which cannot be passed on the editor's command \
-                line intact"
-            )
+            control_refusal.reason,
+            "it contains a control character, which cannot be passed on the editor's command line \
+                intact"
         );
-        assert!(find_uproject_path_refusal_reason("D:\\P\\-uaip-x.uproject", true).is_some());
-        assert!(find_uproject_path_refusal_reason("D:\\P\\a.uproject", true).is_none());
+        assert!(find_uproject_path_screening_refusal("D:\\P\\-uaip-x.uproject", true).is_some());
+        assert!(find_uproject_path_screening_refusal("D:\\P\\a.uproject", true).is_none());
         // A UAIP ini override is refused unless the startup setting allowed it.
-        assert!(find_uproject_path_refusal_reason("-ini:UAIP:[A]:B=C", true).is_some());
-        assert!(find_uproject_path_refusal_reason("-ini:UAIP:[A]:B=C", false).is_none());
+        assert!(find_uproject_path_screening_refusal("-ini:UAIP:[A]:B=C", true).is_some());
+        assert!(find_uproject_path_screening_refusal("-ini:UAIP:[A]:B=C", false).is_none());
     }
 
     #[test]
     fn a_project_path_that_could_carry_an_argument_is_refused() {
         assert_eq!(
-            find_uproject_path_launch_refusal("D:\\a\"b.uproject").map(|found| found.0),
+            find_uproject_path_launch_refusal("D:\\a\"b.uproject").map(|found| found.code),
             Some("InvalidParams")
         );
         assert_eq!(
-            find_uproject_path_launch_refusal("D:\\a -x\\b.uproject").map(|found| found.0),
+            find_uproject_path_launch_refusal("D:\\a -x\\b.uproject").map(|found| found.code),
             Some("PolicyViolation")
         );
         // The ideographic space is engine whitespace, and is not quoted by the launcher.
@@ -2044,23 +2206,175 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_assessment_is_a_precondition_failure_with_its_own_text() {
-        for reload_assessment in [
-            ConfigReloadAssessment::NotOwnedResponsive,
-            ConfigReloadAssessment::NotOwnedUnresponsive,
-            ConfigReloadAssessment::UntrackedListener,
-            ConfigReloadAssessment::SelfRestartPending,
-            ConfigReloadAssessment::PeerReplacementUnverified,
+    fn a_refused_assessment_has_its_own_code_and_text() {
+        for (reload_assessment, expected_code) in [
+            (ConfigReloadAssessment::NotOwnedResponsive, "NotAllowed"),
+            (ConfigReloadAssessment::NotOwnedUnresponsive, "NotAllowed"),
+            (ConfigReloadAssessment::UntrackedListener, "NotAllowed"),
+            (
+                ConfigReloadAssessment::SelfRestartPending,
+                "TooManyRequests",
+            ),
+            (
+                ConfigReloadAssessment::PeerReplacementUnverified,
+                "NotAllowed",
+            ),
         ] {
-            let text = refusal_message(reload_assessment).expect("a message");
+            let (_, text) = describe_assessment_refusal(reload_assessment).expect("a refusal");
             assert!(text.starts_with(REFUSAL_OPENER));
             let answer = build_reload_refusal(reload_assessment, None);
             let payload = read_uaip_payload(&json!({"result": answer})).expect("payload");
-            assert_eq!(payload["ErrorCode"], "PreconditionFailed");
+            assert_eq!(payload["ErrorCode"], expected_code);
             assert_eq!(payload["ErrorMessage"], text);
         }
-        assert!(refusal_message(ConfigReloadAssessment::EditorRefused).is_none());
-        assert!(refusal_message(ConfigReloadAssessment::EditorStopped).is_none());
+        assert!(describe_assessment_refusal(ConfigReloadAssessment::EditorRefused).is_none());
+        assert!(describe_assessment_refusal(ConfigReloadAssessment::EditorStopped).is_none());
+    }
+
+    #[test]
+    fn a_screened_argument_is_a_policy_violation_that_names_its_category() {
+        let _records_guard = RECORDS_TEST_LOCK.lock().expect("no test panicked");
+        for (argument_prefix, expected_reason) in [
+            ("-uaip-policy-x=", "SafetyPolicyFlag"),
+            ("-uaip-x=", "UaipFlag"),
+            ("-ini:UAIP:[A]:B=", "UaipIniOverride"),
+            ("-CmdLineFile=", "ConfigRedirect"),
+            // Refused only by the screening a reload adds.
+            ("-OtherIni=", "ConfigRedirect"),
+            ("-ExecCmds=", "ConsoleCommandExecution"),
+            ("-run=", "CommandletLaunch"),
+            ("-ExecutePythonScript=", "PythonExecution"),
+            ("-DPCVars=", "ConsoleVariableOverride"),
+            ("-ini:Engine:[A]:B=", "EngineIniOverride"),
+            ("-Plugin=", "PluginLoading"),
+            ("-SessionOwner=", "ExternalCommandEndpoint"),
+        ] {
+            let shared_state = reloadable_bridge();
+            let extra_argument = format!("{argument_prefix}{ARGUMENT_VALUE}");
+
+            let payload = reload_with_arguments(&shared_state, &[&extra_argument]);
+
+            assert_eq!(payload["ErrorCode"], "PolicyViolation", "{argument_prefix}");
+            assert_eq!(
+                payload["Result"]["DeclineReason"], expected_reason,
+                "{argument_prefix}"
+            );
+            assert!(!payload.to_string().contains(ARGUMENT_VALUE));
+            assert!(shared_state
+                .configured_snapshot()
+                .editor_extra_arguments
+                .is_empty());
+            let recorded = last_reload_refusal().expect("recorded");
+            assert!(!recorded.text.contains(ARGUMENT_VALUE));
+        }
+    }
+
+    #[test]
+    fn a_malformed_or_repeated_argument_stays_invalid_input() {
+        let _records_guard = RECORDS_TEST_LOCK.lock().expect("no test panicked");
+        for extra_argument in ["  ", "-a\tb", "-unattended", "-nopause"] {
+            let shared_state = reloadable_bridge();
+
+            let payload = reload_with_arguments(&shared_state, &[extra_argument]);
+
+            assert_eq!(payload["ErrorCode"], "InvalidParams", "{extra_argument:?}");
+            assert!(payload["Result"].get("DeclineReason").is_none());
+            assert!(shared_state
+                .configured_snapshot()
+                .editor_extra_arguments
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn a_screened_project_path_is_a_policy_violation_that_names_its_category() {
+        let _records_guard = RECORDS_TEST_LOCK.lock().expect("no test panicked");
+        for (uproject_path, expected_reason) in [
+            (
+                format!("D:\\P\\-uaip-policy-{ARGUMENT_VALUE}.uproject"),
+                "SafetyPolicyFlag",
+            ),
+            (
+                format!("D:\\P\\-uaip-{ARGUMENT_VALUE}.uproject"),
+                "UaipFlag",
+            ),
+            (
+                format!("-ini:UAIP:[A]:B={ARGUMENT_VALUE}"),
+                "UaipIniOverride",
+            ),
+            (
+                format!("D:\\P\\-CmdLineFile={ARGUMENT_VALUE}"),
+                "ConfigRedirect",
+            ),
+            // Refused only by the screening of a path that differs from the one in effect.
+            (
+                format!("D:\\{ARGUMENT_VALUE} x\\MyCommandlet"),
+                "CommandletLaunch",
+            ),
+        ] {
+            let shared_state = reloadable_bridge();
+            let path_in_effect = shared_state.configured_snapshot().uproject_path;
+
+            let payload = reload_with_uproject_path(&shared_state, &uproject_path);
+
+            assert_eq!(payload["ErrorCode"], "PolicyViolation", "{expected_reason}");
+            assert_eq!(payload["Result"]["DeclineReason"], expected_reason);
+            assert!(!payload.to_string().contains(ARGUMENT_VALUE));
+            assert_eq!(
+                shared_state.configured_snapshot().uproject_path,
+                path_in_effect
+            );
+            let recorded = last_reload_refusal().expect("recorded");
+            assert!(!recorded.text.contains(ARGUMENT_VALUE));
+        }
+    }
+
+    #[test]
+    fn a_project_path_refusal_without_a_category_keeps_its_code() {
+        let _records_guard = RECORDS_TEST_LOCK.lock().expect("no test panicked");
+        for (uproject_path, expected_code) in [
+            (
+                format!("D:\\P\\{ARGUMENT_VALUE}\n.uproject"),
+                "InvalidParams",
+            ),
+            (
+                format!("D:\\P\\{ARGUMENT_VALUE}\".uproject"),
+                "InvalidParams",
+            ),
+            (
+                format!("D:\\{ARGUMENT_VALUE} -x\\a.uproject"),
+                "PolicyViolation",
+            ),
+        ] {
+            let shared_state = reloadable_bridge();
+            let path_in_effect = shared_state.configured_snapshot().uproject_path;
+
+            let payload = reload_with_uproject_path(&shared_state, &uproject_path);
+
+            assert_eq!(payload["ErrorCode"], expected_code, "{uproject_path:?}");
+            assert!(payload["Result"].get("DeclineReason").is_none());
+            assert!(!payload.to_string().contains(ARGUMENT_VALUE));
+            assert_eq!(
+                shared_state.configured_snapshot().uproject_path,
+                path_in_effect
+            );
+        }
+    }
+
+    #[test]
+    fn a_replaced_executable_is_not_allowed() {
+        let _records_guard = RECORDS_TEST_LOCK.lock().expect("no test panicked");
+        let mut shared_state = reloadable_bridge();
+        shared_state.exe = ExeFingerprint::replaced_for_tests();
+
+        let payload = reload_with_arguments(&shared_state, &["-a"]);
+
+        assert_eq!(payload["ErrorCode"], "NotAllowed");
+        assert_eq!(payload["ErrorMessage"], EXECUTABLE_REPLACED_REFUSAL);
+        assert!(shared_state
+            .configured_snapshot()
+            .editor_extra_arguments
+            .is_empty());
     }
 
     #[test]
@@ -2219,6 +2533,7 @@ mod tests {
 
     #[test]
     fn a_refusal_is_recorded_with_its_source() {
+        let _records_guard = RECORDS_TEST_LOCK.lock().expect("no test panicked");
         let answer = reject_as_invalid(
             CONFIG_VALIDATION_ERROR_CODE,
             "Refused.",
@@ -2304,6 +2619,7 @@ mod tests {
 
     #[test]
     fn a_stopped_lifecycle_is_recorded_as_an_apply_failure() {
+        let _records_guard = RECORDS_TEST_LOCK.lock().expect("no test panicked");
         record_refusal("Earlier refusal.", RefusalSource::BridgeFiles);
         let answer = decline_apply_failure();
         let payload = read_uaip_payload(&json!({"result": answer})).expect("payload");

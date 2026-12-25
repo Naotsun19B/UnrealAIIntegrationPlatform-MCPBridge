@@ -74,6 +74,19 @@ KNOWN_DIFFERENCES: Final[dict[str, str]] = {
             "directly; the Python bridge's HTTP client honours them, so a proxy named there receives its requests.",
     "X-21": "role_name, role_token_file and auth_token_file are fixed when the Rust bridge starts, so a reload keeps "
             "the role it presents; the Python bridge derives them again on every reload.",
+    "X-23": "An EditorExtraArgs element or a UProjectPath a reload refuses by a screening rule is PolicyViolation "
+            "with the rule's category in Result.DeclineReason; the Python bridge gives no DeclineReason, and answers "
+            "InvalidParams for the rules every launch applies (SafetyPolicy flags, -uaip- flags, UAIP ini overrides, "
+            "the switches that replace the UAIP ini). A UProjectPath with a switch after whitespace names no "
+            "category in either bridge.",
+    "X-24": "A reload refused for the state of the editor or the bridge executable is NotAllowed (an editor the "
+            "bridge did not launch, an unrecorded listener, an unverified replacement, a replaced executable) or, "
+            "while the editor restarts itself, TooManyRequests; the Python bridge answers PreconditionFailed for the "
+            "editor states, and PolicyViolation by default for its own replaced source files.",
+    "X-25": "The restart status query ends at the first answer that asking again cannot change (also InvalidParams, "
+            "Unauthenticated, AbilityUnavailable, UnsupportedOperation, NotAllowed, Conflict, InternalError); the "
+            "Python bridge ends only on PolicyViolation, CapabilityNotAvailable and CommandNotFound and keeps asking "
+            "on the others.",
 }
 
 # Name of the pytest marker that carries a difference id.
